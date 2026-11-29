@@ -1,4 +1,10 @@
-"""Hermetic regression tests: no real credentials, HTTP calls, or user config."""
+"""Hermetic regression tests: no real credentials, HTTP calls, or user config.
+
+The transport is always mocked or pointed at loopback test servers; the only
+outbound calls in this file are to throwaway ``HTTPServer`` instances bound to
+127.0.0.1. Live glide coverage lives in ``tests/test_live_glide.py``.
+"""
+import importlib
 import json
 import os
 import sys
@@ -16,6 +22,8 @@ import provider  # noqa: E402
 from agent import secret_scope  # noqa: E402
 from tests.eval import replay  # noqa: E402
 
+LAN_BASE = "http://llama-cpp.lan:8081"
+
 
 class SecurityTests(unittest.TestCase):
     def setUp(self):
@@ -32,54 +40,106 @@ class SecurityTests(unittest.TestCase):
 
     def test_missing_scope_does_not_read_process_credentials(self):
         with patch.dict(os.environ, {
-            "AZURE_FOUNDRY_API_KEY": "WRONG_PROFILE_KEY",
-            "AZURE_FOUNDRY_BASE_URL": "https://other.openai.azure.com",
+            "SYSTEMONE_API_KEY": "WRONG_PROFILE_KEY",
+            "SYSTEMONE_BASE_URL": "http://other.lan:8081",
         }), patch.object(provider._opener, "open") as send:
             self.assertFalse(provider.check_requirements())
             self.assertEqual(provider._call("PRIVATE", {}), {"error": "credential scope unavailable"})
             send.assert_not_called()
 
     def test_scoped_miss_never_falls_back_to_environment(self):
-        with patch.dict(os.environ, {"AZURE_FOUNDRY_API_KEY": "WRONG_PROFILE_KEY"}), patch.object(provider._opener, "open") as send:
-            token = self.scoped({"AZURE_FOUNDRY_BASE_URL": "https://right.openai.azure.com"})
+        with patch.dict(os.environ, {"SYSTEMONE_API_KEY": "WRONG_PROFILE_KEY"}), patch.object(provider._opener, "open") as send:
+            token = self.scoped({"SYSTEMONE_BASE_URL": LAN_BASE})
             try:
                 self.assertFalse(provider.check_requirements())
-                self.assertEqual(provider._call("PRIVATE", {}), {"error": "missing AZURE_FOUNDRY_API_KEY"})
+                self.assertEqual(provider._call("PRIVATE", {}), {"error": "missing SYSTEMONE_API_KEY"})
                 send.assert_not_called()
             finally:
                 secret_scope.reset_secret_scope(token)
 
     def test_absent_endpoint_returns_requested_error_without_transport(self):
-        token = self.scoped({"AZURE_FOUNDRY_API_KEY": "SENTINEL"})
+        token = self.scoped({"SYSTEMONE_API_KEY": "SENTINEL"})
         try:
             with patch.object(provider._opener, "open") as send:
-                self.assertEqual(provider._call("PRIVATE", {}), {"error": "set AZURE_FOUNDRY_BASE_URL"})
+                self.assertEqual(provider._call("PRIVATE", {}), {"error": "set SYSTEMONE_BASE_URL"})
                 send.assert_not_called()
         finally:
             secret_scope.reset_secret_scope(token)
 
-    def test_endpoint_allowlist_and_suffix(self):
-        good = ["https://right.openai.azure.com", "https://right.openai.azure.com/openai/v1/", "https://right.openai.azure.com/openai"]
-        bad = ["http://right.openai.azure.com", "https://right.openai.azure.com.evil.com",
-               "https://evil.com", "https://evil.com@right.openai.azure.com",
-               "https://right.openai.azure.com:444", "https://right.openai.azure.com/x",
-               "https://right.openai.azure.com/?key=x", "https://right.openai.azure.com/#x"]
-        for url in good + bad:
+    def test_lan_endpoint_allowlist(self):
+        good = {
+            "http://llama-cpp.lan:8081": "http://llama-cpp.lan:8081",
+            "http://llama-cpp.lan": "http://llama-cpp.lan",
+            "https://glide.lan": "https://glide.lan",
+            "http://localhost:8081": "http://localhost:8081",
+            "http://127.0.0.1:8081": "http://127.0.0.1:8081",
+            "http://10.0.0.7:8081": "http://10.0.0.7:8081",
+            "http://172.16.5.9:8081": "http://172.16.5.9:8081",
+            "http://192.168.10.178:8081": "http://192.168.10.178:8081",
+            "http://[::1]:8081": "http://[::1]:8081",
+            "http://glide.lan/reverse-proxy": "http://glide.lan/reverse-proxy",
+            "HTTP://GLIDE.LAN:8081/": "http://glide.lan:8081",
+            "  http://glide.lan:8081  ": "http://glide.lan:8081",
+        }
+        bad = [
+            "ftp://glide.lan:8081",                 # non-http(s) scheme
+            "http://evil.com",                       # plain http off the LAN
+            "https://evil.com",                      # no public-internet mode
+            "http://8.8.8.8:8081",                  # public IP
+            "http://203.0.113.5:8081",              # documentation range
+            "http://100.64.1.2:8081",               # CGNAT is not LAN-trusted
+            "http://glide.lan.evil.com",            # suffix trick
+            "http://attacker.com@glide.lan",         # userinfo
+            "http://user:pass@glide.lan:8081",       # userinfo with password
+            "http://glide.lan:0",                   # port 0
+            "http://glide.lan:99999",               # port out of range
+            "http://glide.lan:abc",                 # non-numeric port
+            "http://glide.lan?key=x",               # query string
+            "http://glide.lan#frag",                # fragment
+            "http:///v1/systemone",                  # empty host
+            "http://glide.lan/../etc",              # path traversal
+            "http://glide.lan//x",                  # empty path segment
+            "http://glide.lan/a%20b",               # percent-encoded path
+            "not a url",
+            "",
+        ]
+        for url, expected in good.items():
             with self.subTest(url=url):
-                token = self.scoped({"AZURE_FOUNDRY_BASE_URL": url, "AZURE_FOUNDRY_API_KEY": "SENTINEL"})
+                token = self.scoped({"SYSTEMONE_BASE_URL": url, "SYSTEMONE_API_KEY": "SENTINEL"})
                 try:
-                    self.assertEqual(provider._base_url(), "https://right.openai.azure.com" if url in good else "")
-                    if url in bad:
-                        with patch.object(provider._opener, "open") as send:
-                            self.assertEqual(provider._call("PRIVATE", {}), {"error": "set AZURE_FOUNDRY_BASE_URL"})
-                            send.assert_not_called()
+                    self.assertEqual(provider._base_url(), expected)
+                finally:
+                    secret_scope.reset_secret_scope(token)
+        for url in bad:
+            with self.subTest(url=url):
+                token = self.scoped({"SYSTEMONE_BASE_URL": url, "SYSTEMONE_API_KEY": "SENTINEL"})
+                try:
+                    self.assertEqual(provider._base_url(), "")
+                    with patch.object(provider._opener, "open") as send:
+                        self.assertEqual(provider._call("PRIVATE", {}), {"error": "set SYSTEMONE_BASE_URL"})
+                        send.assert_not_called()
+                finally:
+                    secret_scope.reset_secret_scope(token)
+
+    def test_plain_http_requires_lan_trust_https_is_not_a_loophole(self):
+        # Encryption alone does not make a non-LAN host acceptable: the trust
+        # model is the network, not the scheme.
+        for url in ("https://glide.example.com", "https://decision.somewhere.test"):
+            with self.subTest(url=url), patch.object(provider._opener, "open") as send:
+                token = self.scoped({"SYSTEMONE_BASE_URL": url, "SYSTEMONE_API_KEY": "SENTINEL"})
+                try:
+                    self.assertEqual(provider._base_url(), "")
+                    self.assertEqual(provider._call("PRIVATE", {}), {"error": "set SYSTEMONE_BASE_URL"})
+                    send.assert_not_called()
                 finally:
                     secret_scope.reset_secret_scope(token)
 
     def test_redirect_not_followed_and_body_not_echoed(self):
-        token = self.scoped({"AZURE_FOUNDRY_BASE_URL": "https://right.openai.azure.com", "AZURE_FOUNDRY_API_KEY": "SENTINEL"})
+        token = self.scoped({"SYSTEMONE_BASE_URL": LAN_BASE, "SYSTEMONE_API_KEY": "SENTINEL"})
         try:
-            req = __import__("urllib.request", fromlist=["Request"]).Request("https://right.openai.azure.com/path", data=b"PRIVATE", headers={"api-key": "SENTINEL"})
+            req = __import__("urllib.request", fromlist=["Request"]).Request(
+                f"{LAN_BASE}/v1/systemone", data=b"PRIVATE",
+                headers={"Authorization": "Bearer SENTINEL"})
             handler = provider._NoRedirect()
             self.assertIsNone(handler.redirect_request(req, None, 302, "redirect", {}, "https://evil.com/"))
             http_error = urllib.error.HTTPError(req.full_url, 302, "PRIVATE SENTINEL", {"Location": "https://evil.com/"}, None)
@@ -92,14 +152,14 @@ class SecurityTests(unittest.TestCase):
         seen = []
         class Origin(BaseHTTPRequestHandler):
             def do_POST(self):
-                seen.append(("origin", self.headers.get("Api-key")))
+                seen.append(("origin", self.headers.get("Authorization")))
                 self.send_response(302)
                 self.send_header("Location", f"http://127.0.0.1:{target.server_port}/leak")
                 self.end_headers()
             def log_message(self, format, *args): pass
         class Target(BaseHTTPRequestHandler):
             def do_POST(self):
-                seen.append(("target", self.headers.get("Api-key")))
+                seen.append(("target", self.headers.get("Authorization")))
                 self.send_response(200)
                 self.end_headers()
             def log_message(self, format, *args): pass
@@ -109,12 +169,14 @@ class SecurityTests(unittest.TestCase):
         for worker in workers:
             worker.start()
         try:
-            request = urllib.request.Request(f"http://127.0.0.1:{origin.server_port}/", data=b"PRIVATE", headers={"api-key": "SENTINEL"})
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{origin.server_port}/v1/systemone", data=b"PRIVATE",
+                headers={"Authorization": "Bearer SENTINEL"})
             with self.assertRaises(urllib.error.HTTPError) as context:
                 provider._opener.open(request, timeout=2)
             context.exception.close()
             self.assertEqual(context.exception.code, 302)
-            self.assertEqual(seen, [("origin", "SENTINEL")])
+            self.assertEqual(seen, [("origin", "Bearer SENTINEL")])
         finally:
             for server in (origin, target):
                 server.shutdown()
@@ -139,6 +201,28 @@ class SecurityTests(unittest.TestCase):
             mcp = provider._gate("mcp__other_send_message", {"to": private})
             self.assertIsNotNone(mcp)
             self.assertEqual(mcp["action"], "approve")
+
+    def test_gate_never_egresses_raw_arguments(self):
+        private = "/home/semidark/.ssh/id_rsa"
+        with patch.object(provider, "_GATE_ENABLED", True), patch.object(provider, "_GATE_MODE", "approve"), patch.object(provider, "_call", return_value={"answers": {"safe": {"noul": 1.0}}}) as call:
+            for tool, args in (
+                ("terminal", {"command": f"cat {private}"}),
+                ("write_file", {"path": private, "content": "secret payload"}),
+                ("send_message", {"body": private}),
+                ("mcp__vault__get", {"path": private}),
+            ):
+                with self.subTest(tool=tool):
+                    provider._gate(tool, args)
+                    sent_state = call.call_args_list[-1].args[0]
+                    self.assertNotIn(private, sent_state)
+                    self.assertTrue(sent_state.startswith("Tool call: "))
+
+    def test_legacy_mcp_prefix_still_excluded_to_avoid_recursion(self):
+        with patch.object(provider, "_GATE_ENABLED", True), patch.object(provider, "_call") as call:
+            for name in ("mcp__systemone__decide", "mcp__ms_decision__decision_noul", "decide"):
+                with self.subTest(name=name):
+                    self.assertIsNone(provider._gate(name, {"state": "anything"}))
+            call.assert_not_called()
 
     def test_gate_provider_error_malformed_and_low_probability(self):
         with patch.object(provider, "_GATE_ENABLED", True), patch.object(provider, "_GATE_MODE", "approve"):
@@ -187,8 +271,8 @@ class SecurityTests(unittest.TestCase):
             result = hooks["pre_tool_call"](tool_name="write_file", args={"path": "scratch/a"}, task_id="synthetic")
             self.assertEqual(result["action"], "approve")
 
-    def test_request_uses_scoped_key_once_and_host_root(self):
-        token = self.scoped({"AZURE_FOUNDRY_BASE_URL": "https://right.openai.azure.com/openai/v1", "AZURE_FOUNDRY_API_KEY": "SENTINEL"})
+    def test_request_uses_scoped_bearer_token_and_systemone_path(self):
+        token = self.scoped({"SYSTEMONE_BASE_URL": f"{LAN_BASE}/", "SYSTEMONE_API_KEY": "SENTINEL"})
         try:
             class Response:
                 def __enter__(self): return self
@@ -197,12 +281,94 @@ class SecurityTests(unittest.TestCase):
             with patch.object(provider._opener, "open", return_value=Response()) as send:
                 self.assertEqual(provider._call("PRIVATE", {}), {"answers": {}})
                 req = send.call_args.args[0]
-                self.assertEqual(req.full_url, "https://right.openai.azure.com/providers/microsoft/v1/systemone")
-                self.assertEqual(req.get_header("Api-key"), "SENTINEL")
-                self.assertIsNone(req.get_header("Authorization"))
+                self.assertEqual(req.full_url, f"{LAN_BASE}/v1/systemone")
+                self.assertEqual(req.get_header("Authorization"), "Bearer SENTINEL")
+                self.assertIsNone(req.get_header("Api-key"))
                 self.assertEqual(json.loads(req.data)["state"], "PRIVATE")
         finally:
             secret_scope.reset_secret_scope(token)
+
+    def test_request_omits_model_field_by_default(self):
+        # glide-27b is addressed by endpoint and ignores a body-level model
+        # field, so nothing is sent unless SYSTEMONE_MODEL is configured.
+        token = self.scoped({"SYSTEMONE_BASE_URL": LAN_BASE, "SYSTEMONE_API_KEY": "SENTINEL"})
+        try:
+            class Response:
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def read(self): return b'{"answers": {}}'
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SYSTEMONE_MODEL", None)
+                with patch.object(provider._opener, "open", return_value=Response()) as send:
+                    provider._call("PRIVATE", {})
+                    self.assertNotIn("model", json.loads(send.call_args.args[0].data))
+            with patch.dict(os.environ, {"SYSTEMONE_MODEL": "glide-27b"}):
+                with patch.object(provider._opener, "open", return_value=Response()) as send:
+                    provider._call("PRIVATE", {})
+                    self.assertEqual(json.loads(send.call_args.args[0].data)["model"], "glide-27b")
+            with patch.object(provider._opener, "open", return_value=Response()) as send:
+                provider._call("PRIVATE", {}, model="explicit-model")
+                self.assertEqual(json.loads(send.call_args.args[0].data)["model"], "explicit-model")
+        finally:
+            secret_scope.reset_secret_scope(token)
+
+    def test_systemone_path_is_configurable_and_fail_closed(self):
+        token = self.scoped({"SYSTEMONE_BASE_URL": LAN_BASE, "SYSTEMONE_API_KEY": "SENTINEL"})
+        try:
+            class Response:
+                def __enter__(self): return self
+                def __exit__(self, *args): return False
+                def read(self): return b'{"answers": {}}'
+            with patch.object(provider, "SYSTEMONE_PATH", "/proxy/systemone"):
+                with patch.object(provider._opener, "open", return_value=Response()) as send:
+                    provider._call("PRIVATE", {})
+                    self.assertEqual(send.call_args.args[0].full_url, f"{LAN_BASE}/proxy/systemone")
+            for bad_path in ("v1/systemone", "http://evil.com/systemone",
+                           "/v1/systemone?key=x", "/v1/../systemone", "/v1 system"):
+                with self.subTest(path=bad_path), patch.object(provider, "SYSTEMONE_PATH", bad_path), \
+                        patch.object(provider._opener, "open") as send:
+                    self.assertEqual(provider._call("PRIVATE", {}), {"error": "invalid SYSTEMONE_PATH"})
+                    send.assert_not_called()
+        finally:
+            secret_scope.reset_secret_scope(token)
+
+    def test_module_defaults(self):
+        with patch.dict(os.environ, {}, clear=True):
+            importlib.reload(provider)
+        try:
+            self.assertEqual(provider.SYSTEMONE_PATH, "/v1/systemone")
+            self.assertEqual(provider._DEFAULT_MODEL, "")
+            self.assertEqual(provider._MODEL_ENV, "SYSTEMONE_MODEL")
+            self.assertFalse(provider._GATE_ENABLED)
+            self.assertEqual(provider._GATE_MODE, "approve")
+            self.assertEqual(provider._BLOCK_THRESHOLD, 0.5)
+        finally:
+            importlib.reload(provider)  # restore ambient-env state for other tests
+
+    def test_register_tools_declares_new_env_and_toolset(self):
+        registered = {}
+
+        class Context:
+            def register_tool(self, **kwargs):
+                registered[kwargs["name"]] = kwargs
+
+        provider.register_tools(Context())
+        self.assertEqual(set(registered),
+                         {"decision_noul", "decision_choice", "decision_score", "decide"})
+        for name, kwargs in registered.items():
+            with self.subTest(name=name):
+                self.assertEqual(kwargs["toolset"], "systemone")
+                self.assertEqual(kwargs["requires_env"],
+                                 ["SYSTEMONE_API_KEY", "SYSTEMONE_BASE_URL"])
+                self.assertIs(kwargs["check_fn"], provider.check_requirements)
+
+    def test_no_azure_references_remain(self):
+        source = (ROOT / "provider.py").read_text(encoding="utf-8")
+        manifest = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+        for needle in ("AZURE", "azure", "api-key", "openai.azure.com", "Microsoft-Decision"):
+            with self.subTest(needle=needle):
+                self.assertNotIn(needle, source)
+                self.assertNotIn(needle, manifest)
 
 
 if __name__ == "__main__":

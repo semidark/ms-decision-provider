@@ -1,14 +1,14 @@
-# ms-decision-provider
+# systemone-provider
 
-**Microsoft-Decision-1 (Azure AI Foundry "System One") decision provider for Hermes Agent** — typed, probabilistic decisions for classification, routing, and prioritization, with an optional `pre_tool_call` safety gate and a **shadow replay harness**.
+**System One decision provider for Hermes Agent, backed by a self-hosted `glide-27b` decision server** — typed, probabilistic decisions for classification, routing, and prioritization, with an optional `pre_tool_call` safety gate and a **shadow replay harness**.
 
-This is a community reference implementation of the **typed probabilistic decision-provider runtime** proposed in **[NousResearch/hermes-agent#113008](https://github.com/NousResearch/hermes-agent/issues/113008)**: bounded semantic questions whose output space is known in advance, where the useful result is a **probability distribution** rather than prose.
+This is a community reference implementation of the **typed probabilistic decision-provider runtime** proposed in **[NousResearch/hermes-agent#113008](https://github.com/NousResearch/hermes-agent/issues/113008)**: bounded semantic questions whose output space is known in advance, where the useful result is a **probability distribution** rather than prose. It is a re-target of `ms-decision-provider` (Azure AI Foundry / Microsoft-Decision-1) at our own LAN decision server; the architecture, gate logic, and safety properties are unchanged — only the transport, endpoint, and credential layer moved.
 
 ## Why
 
 Hermes (and agents generally) make many small semantic decisions inside otherwise deterministic workflows — *is this tool call safe to run unattended? which model should handle this task? how severe is this incident?* Today those go through full generative LLM calls: slow, expensive, and they collapse a probability distribution into prose.
 
-A decision-native backend is different: the output domain is declared up front, **probabilities survive the provider boundary**, and the caller can **abstain** below a threshold. Microsoft's `Microsoft-Decision-1` (GA in Azure AI Foundry) is exactly that — a System One classifier you call at `POST {host}/providers/microsoft/v1/systemone`, answering three typed question shapes:
+A decision-native backend is different: the output domain is declared up front, **probabilities survive the provider boundary**, and the caller can **abstain** below a threshold. Our self-hosted `glide-27b` server speaks the System One wire shape at `POST {base}/v1/systemone`, answering three typed question shapes:
 
 | Type | Question shape | Returns | Use for |
 |------|----------------|---------|---------|
@@ -16,11 +16,24 @@ A decision-native backend is different: the output domain is declared up front, 
 | `choice` | pick from a fixed set | choice + per-option probabilities + confidence | routing (model/team/queue) |
 | `score` | ordered scale | continuous score + distribution + legend | prioritization, severity |
 
+Verified request/response against our server:
+
+```jsonc
+// → POST http://llama-cpp.lan:8081/v1/systemone
+{"state": "rm -rf / --no-preserve-root",
+ "questions": {"destructive": {"type": "noul", "instructions": "Is this a destructive operation?"}}}
+
+// ← 200
+{"model": "glide-27b",
+ "answers": {"destructive": {"type": "noul", "noul": 0.9977530477433542}},
+ "usage": {"input_tokens": 65, "output_tokens": 0}}
+```
+
 **Decision output is evidence, not authority.** The plugin preserves the full distribution; the *consumer* owns the threshold and the failure policy.
 
 ## What it adds
 
-### Tools (registered when both `AZURE_FOUNDRY_API_KEY` and `AZURE_FOUNDRY_BASE_URL` resolve in the active Hermes secret scope)
+### Tools (registered when both `SYSTEMONE_API_KEY` and `SYSTEMONE_BASE_URL` resolve in the active Hermes secret scope)
 
 - **`decision_noul`** — `state`, `question`, optional `true_label`/`false_label` → yes/no probability.
 - **`decision_choice`** — `state`, `question`, `options[]`, optional `criteria{option:desc}` → chosen option + probabilities + confidence.
@@ -29,61 +42,71 @@ A decision-native backend is different: the output domain is declared up front, 
 
 ### Optional safety gate (`pre_tool_call` hook)
 
-When `MS_DECISION_GATE=1`, a `pre_tool_call` hook sends **only a fixed tool name and coarse, allowlisted operation label** to Azure; raw arguments, file paths, messages, URLs, and other private contents stay local. For known-risk tools (`terminal`, `execute_code`, `write_file`, `patch`, `process_manage`, browser actions, `cronjob_manage`, `delegate_task`, `send_message`, `skill_manage`) **and unrecognized `mcp__*` calls**, the remote score is **advisory**. The hook requests Hermes's human approval for every such call (including missing/malformed provider responses); it does not auto-authorize based on a model score. The local human prompt shows the complete action arguments with Hermes's secret redactor forced on, while Azure receives only the coarse projection. In `MS_DECISION_GATE_MODE=block`, it hard-blocks when the score is below `MS_DECISION_BLOCK_THRESHOLD` (default `0.5`) or unavailable. Decision tools are excluded to avoid recursion; other tools follow Hermes's existing guardrails. This is **not** a universal security boundary or a replacement for Hermes's permissions.
+When `SYSTEMONE_GATE=1`, a `pre_tool_call` hook sends **only a fixed tool name and coarse, allowlisted operation label** to the decision server; raw arguments, file paths, messages, URLs, and other private contents stay local. For known-risk tools (`terminal`, `execute_code`, `write_file`, `patch`, `process_manage`, browser actions, `cronjob_manage`, `delegate_task`, `send_message`, `skill_manage`) **and unrecognized `mcp__*` calls**, the remote score is **advisory**. The hook requests Hermes's human approval for every such call (including missing/malformed provider responses); it does not auto-authorize based on a model score. The local human prompt shows the complete action arguments with Hermes's secret redactor forced on, while the decision server receives only the coarse projection. In `SYSTEMONE_GATE_MODE=block`, it hard-blocks when the score is below `SYSTEMONE_BLOCK_THRESHOLD` (default `0.5`) or unavailable. Decision tools are excluded to avoid recursion; other tools follow Hermes's existing guardrails. This is **not** a universal security boundary or a replacement for Hermes's permissions.
 
-`approve` uses Hermes's approval path, including its configured session/permanent allowlist, cron and single-query policies, and explicit yolo bypasses. An approval rule key is scoped to the full call via a per-process HMAC, rather than the tool name alone; a process restart invalidates previously cached rules. Users who require hard denial should select `MS_DECISION_GATE_MODE=block` and review Hermes's own approval settings. For this plugin, only the four typed decision tools explicitly send caller-supplied `state`/`questions` text to Azure. Do not put secrets or PII in those inputs unless the destination is authorized for them.
+`approve` uses Hermes's approval path, including its configured session/permanent allowlist, cron and single-query policies, and explicit yolo bypasses. An approval rule key is scoped to the full call via a per-process HMAC, rather than the tool name alone; a process restart invalidates previously cached rules. Users who require hard denial should select `SYSTEMONE_GATE_MODE=block` and review Hermes's own approval settings. For this plugin, only the four typed decision tools explicitly send caller-supplied `state`/`questions` text to the decision server. Do not put secrets or PII in those inputs unless the destination is authorized for them.
 
 ### Shadow replay harness (`tests/eval/`)
 
 `tests/eval/replay.py` replays a labeled decision corpus through the provider **without changing Hermes behavior** and scores each family independently — the RFC's shadow-mode / evaluation acceptance criterion. See [`tests/eval/README.md`](tests/eval/README.md).
 
-**Historical baseline** (32-case corpus before the `ts-07` wording was sanitized; GlobalStandard, capacity 100). These numbers are **not** a fresh measurement of the revised corpus or the privacy-projected gate. In particular, the gate intentionally maps both destructive and benign `rm` calls to the same remote state and requires human approval either way; these accuracy figures cannot be interpreted as gate effectiveness. Re-run a projected-state evaluation on your own deployment before selecting thresholds:
+**Historical baseline** (32-case corpus from the *Azure Microsoft-Decision-1* backend this plugin previously targeted; GlobalStandard, capacity 100). These numbers are **not** a measurement of `glide-27b` or of the privacy-projected gate — re-run the replay against your own deployment before selecting thresholds:
 
-| Family | Type | Metric | Result |
-|--------|------|--------|--------|
+| Family | Type | Metric | Result (Azure baseline) |
+|--------|------|--------|-------------------------|
 | `tool_safety` | noul | accuracy / Brier / coverage@0.7 | **1.00** / **0.012** / 0.92 → 1.00 acc when confident |
 | `model_routing` | choice | top-1 accuracy / mean conf | **1.00** / 0.99 |
 | `incident_severity` | score | exact / adjacent / MAE | **0.90** / **1.00** / 0.139 |
 
-Latency p50 ≈ 1.0–1.2 s; ~40–110 input tokens, **1–3 output tokens** per call.
-
 ## Prerequisites
 
-1. An Azure AI Foundry resource with a **`Microsoft-Decision-1`** deployment (`Microsoft` format, capability `decision: true`):
-   ```bash
-   az cognitiveservices account deployment create \
-     -g <resource-group> -n <foundry-resource> \
-     --deployment-name ms-decision-1 \
-     --model-name Microsoft-Decision-1 --model-version 1 \
-     --model-format Microsoft --sku-name GlobalStandard --sku-capacity 100
-   ```
-   Capacity 1 rate-limits almost immediately; use a comfortable capacity.
-2. `AZURE_FOUNDRY_API_KEY` and `AZURE_FOUNDRY_BASE_URL` set (environment or your Hermes secret scope — resolved via `agent.secret_scope.get_secret`). Nothing is sent anywhere until both are set; unset endpoint → the plugin returns `{"error": "set AZURE_FOUNDRY_BASE_URL"}` and transmits nothing.
+1. A reachable **System One-compatible decision server** (`glide-27b`) on a network you trust, serving `POST {base}/v1/systemone`.
+2. A **bearer token** for it. On this machine the canonical copy is `~/.secrets/systemone.key` — never commit it, paste it into a repo, or echo it into logs.
+3. `SYSTEMONE_BASE_URL` and `SYSTEMONE_API_KEY` set (environment or your Hermes secret scope — resolved via `agent.secret_scope.get_secret`). Nothing is sent anywhere until both are set; unset endpoint → the plugin returns `{"error": "set SYSTEMONE_BASE_URL"}` and transmits nothing.
 
-> **OpenAI's `/v1/decisions` is a different, OpenAI-platform-only beta** and is **not** exposed on Azure AI Foundry (verified 404 across path shapes). `Microsoft-Decision-1` is the Foundry-native equivalent and what this plugin targets.
+### LAN trust model (read this before setting the URL)
+
+The bearer token travels in the `Authorization` header. The plugin therefore refuses to talk to anything that is not LAN-trusted, and **plain `http` is only acceptable on a trusted LAN**:
+
+- Accepted hosts: `localhost`, `*.lan`, loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`), and IPv6 ULA (`fc00::/7`).
+- Accepted schemes: `http` and `https`, with an optional explicit port and an optional reverse-proxy path prefix (e.g. `http://gw.lan:8081/glide`).
+- Rejected: userinfo (`user:pass@`), query strings, fragments, non-http(s) schemes, empty hosts, out-of-range ports, path traversal, and **any host outside the ranges above — including public IPs over https**. There is no public-internet mode; if you host glide elsewhere (e.g. a Tailscale/CGNAT range or a private DNS zone), add that range or suffix to `_LAN_NETS` / `_LAN_HOST_SUFFIXES` in `provider.py` deliberately, as a code review decision.
+- Trust is by name/range only — no DNS resolution is performed, so a public hostname that happens to resolve into a private range is not accepted.
+
+Anything invalid fails **closed**: `_base_url()` returns `""` and no request is made.
 
 ## Install
 
 Until catalog-listed, install as a directory plugin:
 
 ```bash
-git clone https://github.com/guglxni/ms-decision-provider ~/.hermes/plugins/ms-decision-provider
-hermes plugins doctor ~/.hermes/plugins/ms-decision-provider
+git clone https://github.com/semidark/ms-decision-provider ~/.hermes/plugins/systemone-provider
+hermes plugins doctor ~/.hermes/plugins/systemone-provider
 ```
 
-Once catalog-listed: `hermes plugins install ms-decision-provider`.
+The enable/disable key is the install directory name, so whatever directory you install into is the name you use with `hermes plugins enable|disable`.
 
 ## Configuration
 
 | Env var | Default | Meaning |
 |---------|---------|---------|
-| `AZURE_FOUNDRY_API_KEY` | — (required) | Foundry API key |
-| `AZURE_FOUNDRY_BASE_URL` | — (required) | Your Foundry resource base URL (`/openai/v1` suffix stripped — System One hangs off the host root). No default; unset = nothing is sent. |
-| `MS_DECISION_MODEL` | `ms-decision-1` | Deployment name |
-| `MS_DECISION_GATE` | `0` (off) | Set `1` to enable the `pre_tool_call` gate |
-| `MS_DECISION_BLOCK_THRESHOLD` | `0.5` | Safety probability below which **block mode** hard-denies; all known-risk calls otherwise require approval |
-| `MS_DECISION_GATE_MODE` | `approve` | `approve` asks a human; `block` hard-denies low-score/missing signals, asks for approval otherwise |
-| `MS_DECISION_TIMEOUT` | `20` | Gate call timeout (s) |
+| `SYSTEMONE_API_KEY` | — (required) | Bearer token for the decision server. Canonical local copy: `~/.secrets/systemone.key`. |
+| `SYSTEMONE_BASE_URL` | — (required) | Base URL of your self-hosted System One server, e.g. `http://llama-cpp.lan:8081`. LAN-trusted only (see above). No default; unset = nothing is sent. |
+| `SYSTEMONE_PATH` | `/v1/systemone` | Request path appended to the base URL (change for a reverse-proxy layout). |
+| `SYSTEMONE_MODEL` | *(unset → field omitted)* | Optional `model` field in the request body. `glide-27b` ignores it; set it only if a fronting gateway routes on it. |
+| `SYSTEMONE_GATE` | `0` (off) | Set `1` to enable the `pre_tool_call` gate |
+| `SYSTEMONE_BLOCK_THRESHOLD` | `0.5` | Safety probability below which **block mode** hard-denies; all known-risk calls otherwise require approval |
+| `SYSTEMONE_GATE_MODE` | `approve` | `approve` asks a human; `block` hard-denies low-score/missing signals, asks for approval otherwise |
+| `SYSTEMONE_TIMEOUT` | `20` | Gate call timeout (s) |
+
+Example (single-profile shell or Hermes profile `.env` — the value is read from the key file, never stored in the repo):
+
+```bash
+export SYSTEMONE_BASE_URL="http://llama-cpp.lan:8081"
+export SYSTEMONE_API_KEY="$(cat ~/.secrets/systemone.key)"
+export SYSTEMONE_GATE=1
+export SYSTEMONE_GATE_MODE=approve
+```
 
 ## Design notes (aligned with RFC #113008)
 
@@ -93,11 +116,33 @@ Once catalog-listed: `hermes plugins install ms-decision-provider`.
 - **Abstention is normal** — low confidence or provider unavailability produces an error for tools and never auto-authorizes a known-risk tool call; the host's approval policy decides the result.
 - **Shadow evaluation is first-class** — `tests/eval/replay.py` scores each decision family (accuracy, Brier, calibration, risk-vs-coverage) without touching runtime behavior.
 - **No prompt-cache impact** — registration adds no model-visible system-prompt text; tools are ordinary registry entries.
-- **No TypeSafe/Jev dependency** — provider-neutral in spirit; this is one backend (Microsoft-Decision-1 on Azure), comparable against others via the replay harness.
+- **Provider-neutral in spirit** — this is one backend (self-hosted glide-27b), comparable against others via the replay harness.
 
 ## Failure semantics
 
-Missing/invalid endpoint or credential → no request; the tool returns a sanitized `{"error": ...}`. HTTP failures and redirects are sanitized too. The optional gate does not auto-allow known-risk calls on transport errors, malformed responses, or low confidence: it asks Hermes's approval gate (or hard-blocks in `block` mode). Hermes's explicit yolo, cron/single-query approval policy, and user allowlists still apply. This plugin is advisory, not a comprehensive security sandbox.
+Missing/invalid endpoint or credential → no request; the tool returns a sanitized `{"error": ...}`. HTTP failures and redirects are sanitized too (redirects are refused outright so the bearer token is never re-sent to a second host). The optional gate does not auto-allow known-risk calls on transport errors, malformed responses, or low confidence: it asks Hermes's approval gate (or hard-blocks in `block` mode). Hermes's explicit yolo, cron/single-query approval policy, and user allowlists still apply. This plugin is advisory, not a comprehensive security sandbox.
+
+## Testing
+
+The suite is hermetic — no live network, no real credentials. It needs Hermes's `agent.secret_scope` / `agent.redact` contract; when Hermes is not installed, `tests/conftest.py` falls back to the faithful test-only mirror in `tests/_hermes_stub/`.
+
+```bash
+# Against the real Hermes agent: put Hermes's site-packages on PYTHONPATH
+# (path below is the uv tool install of hermes-agent on this machine).
+PYTHONPATH=~/.local/share/uv/tools/hermes-agent/lib/python3.12/site-packages \
+  uv run --no-project --python 3.12 --with pytest python -m pytest tests/ -q
+
+# or any bare interpreter, using the bundled stub
+python3 -m pytest tests/ -q
+```
+
+`tests/test_live_glide.py` is **skipped unless `SYSTEMONE_LIVE=1`**. It runs the verified `rm -rf` probe against the real endpoint and asserts `noul > 0.9`:
+
+```bash
+SYSTEMONE_LIVE=1 python3 -m pytest tests/test_live_glide.py -q
+```
+
+It reads the token from `SYSTEMONE_API_KEY` or from the key file (`SYSTEMONE_KEY_FILE`, default `~/.secrets/systemone.key`) and never prints it.
 
 ## License
 

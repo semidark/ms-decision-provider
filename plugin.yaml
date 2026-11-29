@@ -1,15 +1,15 @@
-name: ms-decision-provider
-version: 1.0.0
+name: systemone-provider
+version: 2.0.0
 description: >-
-  Microsoft-Decision-1 (Azure AI Foundry System One) decision provider for
-  bounded agent decisions. Registers typed-decision tools (decision_noul,
+  System One decision provider for Hermes Agent, backed by a self-hosted
+  glide-27b decision server. Registers typed-decision tools (decision_noul,
   decision_choice, decision_score, decide) and an optional pre_tool_call gate
   that optionally asks for human approval before known-risk tool calls.
   Probabilities are preserved end-to-end so the consumer owns the threshold.
 author: guglxni
 license: MIT
 requires_hermes: ">=0.21"
-homepage: https://github.com/guglxni/ms-decision-provider
+homepage: https://github.com/semidark/ms-decision-provider
 provides_tools:
   - decision_noul
   - decision_choice
@@ -18,11 +18,9 @@ provides_tools:
 provides_hooks:
   - pre_tool_call
 requires_env:
-  - name: AZURE_FOUNDRY_API_KEY
-    description: "Azure AI Foundry API key for the resource hosting a Microsoft-Decision-1 deployment"
-    url: "https://ai.azure.com"
+  - name: SYSTEMONE_API_KEY
+    description: "Bearer token for the self-hosted glide-27b decision server (e.g. the contents of ~/.secrets/systemone.key). Never sent anywhere if SYSTEMONE_BASE_URL is unset."
     secret: true
-  - name: AZURE_FOUNDRY_BASE_URL
-    description: "Your Foundry resource base URL, e.g. https://<resource>.openai.azure.com (or .../openai/v1). Never sent anywhere if unset."
-    url: "https://ai.azure.com"
+  - name: SYSTEMONE_BASE_URL
+    description: "Base URL of your self-hosted System One server, e.g. http://llama-cpp.lan:8081. Must be a LAN-trusted host (loopback / RFC1918 / IPv6 ULA / localhost / *.lan). Plain HTTP is only accepted on a trusted LAN. Never sent anywhere if unset."
     secret: false

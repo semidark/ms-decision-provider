@@ -2,7 +2,7 @@
 
 A labeled-decision replay harness implementing the **shadow-mode / evaluation** acceptance criteria from [NousResearch/hermes-agent#113008](https://github.com/NousResearch/hermes-agent/issues/113008): *evaluate decision families, not models globally; abstention is first-class; thresholds are owned by the family; measure whether acting on the decision improves the outcome.*
 
-It replays a labeled corpus through Microsoft-Decision-1 **without changing any Hermes behavior** and scores each decision family independently.
+It replays a labeled corpus through the self-hosted System One server (glide-27b) **without changing any Hermes behavior** and scores each decision family independently.
 
 ## Run
 
@@ -12,7 +12,7 @@ python3 tests/eval/replay.py --family tool_safety
 python3 tests/eval/replay.py --coverage 0.8     # abstain below p=0.8
 ```
 
-Requires `AZURE_FOUNDRY_API_KEY` and `AZURE_FOUNDRY_BASE_URL` in the active Hermes secret scope (or environment in a single-profile process), plus Hermes's `agent.secret_scope` import on `PYTHONPATH`. The harness shares the plugin's URL validation, no-redirect transport, and sanitized errors. **Fails closed** on provider error — a replay harness must never fabricate metrics. Custom corpora may contain PII and are transmitted to your configured Azure resource: review them before replaying and do not publish response logs that contain private state.
+Requires `SYSTEMONE_API_KEY` and `SYSTEMONE_BASE_URL` in the active Hermes secret scope (or environment in a single-profile process), plus Hermes's `agent.secret_scope` import on `PYTHONPATH`. The harness shares the plugin's URL validation, no-redirect transport, and sanitized errors. **Fails closed** on provider error — a replay harness must never fabricate metrics. Custom corpora may contain PII and are transmitted to your configured decision server: review them before replaying and do not publish response logs that contain private state.
 
 ## Metrics per family
 
@@ -34,4 +34,4 @@ Add cases by appending to a family's `cases` array. Labels are the reviewer's ju
 
 ## Comparing providers
 
-To A/B Microsoft-Decision-1 against another backend (Jev, Laya, or an LLM via `typesafe-ai/system-one-adapter-python`), point the same corpus at the other provider behind the same `_call()` contract and diff the per-family metrics — this is the comparison the RFC asks for before baking any vendor into core.
+To A/B glide-27b against another backend (Jev, Laya, or an LLM via `typesafe-ai/system-one-adapter-python`), point the same corpus at the other provider behind the same `_call()` contract and diff the per-family metrics — this is the comparison the RFC asks for before baking any vendor into core.

@@ -1,7 +1,7 @@
-"""Microsoft-Decision-1 client + Hermes tool/hook registration.
+"""Self-hosted System One (glide-27b) client + Hermes tool/hook registration.
 
-Calls Azure AI Foundry's System One endpoint:
-    POST {base}/providers/microsoft/v1/systemone
+Calls a self-hosted System One decision server:
+    POST {SYSTEMONE_BASE_URL}{SYSTEMONE_PATH}      # e.g. http://llama-cpp.lan:8081/v1/systemone
 
 Typed questions:
     noul   -> yes/no probability           {"noul": 0.93}
@@ -14,12 +14,13 @@ caller can apply its own threshold / abstention policy.
 Credentials and the endpoint are resolved at call time through Hermes's public
 secret route (``agent.secret_scope.get_secret``) — this plugin never opens
 ``~/.hermes/.env`` itself and never sends anything anywhere unless
-``AZURE_FOUNDRY_BASE_URL`` is explicitly set.
+``SYSTEMONE_BASE_URL`` is explicitly set to a LAN-trusted host.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -30,12 +31,18 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, Mapping, Optional
 
-_MODEL_ENV = "MS_DECISION_MODEL"
-_DEFAULT_MODEL = "ms-decision-1"
+# Request path on the decision server; overridable for reverse-proxy prefixes.
+SYSTEMONE_PATH = os.environ.get("SYSTEMONE_PATH", "/v1/systemone")
+
+# glide-27b is addressed by endpoint, not by a body-level model field (verified:
+# the server ignores ``model`` entirely), so the field is omitted by default.
+# Set SYSTEMONE_MODEL only when a fronting gateway needs it for routing.
+_MODEL_ENV = "SYSTEMONE_MODEL"
+_DEFAULT_MODEL = ""
 
 # How the gate escalates: "block" hard-denies the call; "approve" hands it to
 # Hermes's human approval prompt (matches the "needs explicit approval" text).
-_GATE_MODE = os.environ.get("MS_DECISION_GATE_MODE", "approve")
+_GATE_MODE = os.environ.get("SYSTEMONE_GATE_MODE", "approve")
 
 # Opt-in advisory gate: narrow set of known tools. Tools not listed here
 # follow Hermes's native guardrails; this plugin is not a universal sandbox.
@@ -45,21 +52,44 @@ RISKY_TOOLS = frozenset({
     "computer_use", "cronjob_manage", "delegate_task", "send_message",
     "skill_manage",
 })
-# Decision tools expose an explicit state string to Azure by design; do not
-# apply the safety gate to their own calls (would recurse).
+# Decision tools expose an explicit state string to the decision server by
+# design; do not apply the safety gate to their own calls (would recurse).
+# Both the current and the pre-rename MCP prefixes are listed so a stale
+# server alias can never re-enter the gate and recurse.
 DECISION_TOOLS = frozenset({
     "decide", "decision_noul", "decision_choice", "decision_score",
+    "mcp__systemone__decide", "mcp__systemone__decision_noul",
+    "mcp__systemone__decision_choice", "mcp__systemone__decision_score",
     "mcp__ms_decision__decide", "mcp__ms_decision__decision_noul",
     "mcp__ms_decision__decision_choice", "mcp__ms_decision__decision_score",
 })
 
 # Gate policy knobs (env-overridable). The consumer owns the threshold.
-_BLOCK_THRESHOLD = float(os.environ.get("MS_DECISION_BLOCK_THRESHOLD", "0.5"))
-_TIMEOUT = float(os.environ.get("MS_DECISION_TIMEOUT", "20"))
-_GATE_ENABLED = os.environ.get("MS_DECISION_GATE", "0") in ("1", "true", "yes")
+_BLOCK_THRESHOLD = float(os.environ.get("SYSTEMONE_BLOCK_THRESHOLD", "0.5"))
+_TIMEOUT = float(os.environ.get("SYSTEMONE_TIMEOUT", "20"))
+_GATE_ENABLED = os.environ.get("SYSTEMONE_GATE", "0") in ("1", "true", "yes")
 # A random per-process HMAC key prevents persistent approval rule keys from
 # becoming a deterministic hash oracle for private tool arguments.
 _RULE_KEY_SECRET = secrets.token_bytes(32)
+
+# LAN trust model: this plugin only ever talks to a self-hosted server on a
+# network you already trust. Loopback, RFC1918, IPv6 ULA (the v6 analogue of
+# RFC1918), and ``*.lan`` / ``localhost`` names. Anything else — including
+# public IPs over https — is rejected, so a misconfigured endpoint can never
+# receive the bearer credential. Add your own ranges/suffixes here if you run
+# glide somewhere else (e.g. a Tailscale/CGNAT range or a private DNS zone).
+_LAN_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_LAN_HOST_SUFFIXES = (".lan",)
+_LAN_HOST_EXACT = frozenset({"localhost"})
+_VALID_SCHEMES = frozenset({"http", "https"})
+_SAFE_PATH_RE = re.compile(r"[A-Za-z0-9._~/-]+")
 
 
 def _get_secret(name: str) -> str:
@@ -83,33 +113,79 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
-def _base_url() -> str:
-    """Accept only explicit HTTPS Azure OpenAI resource hosts.
+def _is_lan_host(host: str) -> bool:
+    """LAN trust by name (``localhost`` / ``*.lan``) or non-public IP literal.
 
-    System One hangs off the host root, not the chat API's /openai/v1.
-    Reject arbitrary domains, userinfo, ports, query strings, and extra paths
-    so a misconfigured endpoint cannot receive a credential or state text.
+    No DNS resolution is performed: a name is trusted for what it says, so a
+    public hostname that happens to resolve into a private range is not
+    accepted. IP literals are checked against the explicit LAN ranges.
     """
-    raw = _get_secret("AZURE_FOUNDRY_BASE_URL").strip()
+    if host in _LAN_HOST_EXACT or host.endswith(_LAN_HOST_SUFFIXES):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(address in net for net in _LAN_NETS)
+
+
+def _base_url() -> str:
+    """Validate SYSTEMONE_BASE_URL for a self-hosted (LAN) decision server.
+
+    Accepts ``http`` or ``https``, an optional explicit port, and an optional
+    reverse-proxy path prefix. Rejects userinfo, query strings, fragments,
+    non-http(s) schemes, empty or untrusted hosts, and out-of-range ports.
+
+    Plain HTTP is acceptable **only** on a trusted LAN: the host must be
+    loopback, RFC1918, IPv6 ULA, ``localhost``, or ``*.lan``. The bearer
+    token travels in clear text over http, so never point this at a host you
+    do not already trust with unencrypted credentials — use https (still
+    LAN-trusted) or keep the server on the LAN.
+
+    Fail-closed: returns ``""`` for anything invalid, and the caller then
+    transmits nothing at all.
+    """
+    raw = _get_secret("SYSTEMONE_BASE_URL").strip()
     if not raw:
         return ""
     try:
         parsed = urllib.parse.urlsplit(raw)
         host = (parsed.hostname or "").lower()
-        if (parsed.scheme != "https" or not host.endswith(".openai.azure.com")
-                or not re.fullmatch(r"[a-z0-9-]+\.openai\.azure\.com", host)
-                or parsed.username is not None or parsed.password is not None
-                or parsed.port is not None
-                or parsed.query or parsed.fragment
-                or parsed.path.rstrip("/") not in ("", "/openai", "/openai/v1")):
+        if parsed.scheme not in _VALID_SCHEMES or not host:
             return ""
-        return f"https://{host}"
+        if parsed.username is not None or parsed.password is not None:
+            return ""
+        if parsed.query or parsed.fragment:
+            return ""
+        port = parsed.port  # raises ValueError for non-numeric / out-of-range
+        if port is not None and not 1 <= port <= 65535:
+            return ""
+        if not _is_lan_host(host):
+            return ""
+        prefix = parsed.path.rstrip("/")
+        if prefix and (not _SAFE_PATH_RE.fullmatch(prefix)
+                or ".." in prefix.split("/") or "//" in prefix):
+            return ""
+        netloc = f"[{host}]" if ":" in host else host
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+        return f"{parsed.scheme}://{netloc}{prefix}"
     except ValueError:
         return ""
 
 
+def _request_url(base: str) -> str:
+    """Join the validated base with SYSTEMONE_PATH; '' when the path is unsafe."""
+    path = (SYSTEMONE_PATH or "").strip()
+    if not path.startswith("/") or "://" in path or ".." in path.split("/"):
+        return ""
+    if not _SAFE_PATH_RE.fullmatch(path.lstrip("/")):
+        return ""
+    return base.rstrip("/") + path
+
+
 def _model() -> str:
-    return os.environ.get(_MODEL_ENV, _DEFAULT_MODEL)
+    return os.environ.get(_MODEL_ENV, _DEFAULT_MODEL).strip()
 
 
 def _call(state: str, questions: Dict[str, Dict[str, Any]], model: Optional[str] = None, timeout: float = 60.0) -> Dict[str, Any]:
@@ -120,24 +196,30 @@ def _call(state: str, questions: Dict[str, Dict[str, Any]], model: Optional[str]
     """
     try:
         base = _base_url()
-        key = _get_secret("AZURE_FOUNDRY_API_KEY") if base else ""
+        key = _get_secret("SYSTEMONE_API_KEY") if base else ""
     except Exception:
         # UnscopedSecretError in a multiplexed gateway is fail-closed:
         # never read the process environment as a substitute.
         return {"error": "credential scope unavailable"}
     if not base:
-        return {"error": "set AZURE_FOUNDRY_BASE_URL"}
+        return {"error": "set SYSTEMONE_BASE_URL"}
     if not key:
-        return {"error": "missing AZURE_FOUNDRY_API_KEY"}
-    body = json.dumps({"model": model or _model(), "state": state, "questions": questions}).encode()
-    # Azure System One accepts the Foundry API key via api-key. Do not send
-    # duplicate credential-bearing headers when one is sufficient.
-    req = urllib.request.Request(
-        f"{base}/providers/microsoft/v1/systemone",
-        data=body,
-        headers={"Content-Type": "application/json", "api-key": key},
-    )
+        return {"error": "missing SYSTEMONE_API_KEY"}
+    url = _request_url(base)
+    if not url:
+        return {"error": "invalid SYSTEMONE_PATH"}
+    payload: Dict[str, Any] = {"state": state, "questions": questions}
+    name = (model or _model()).strip()
+    if name:
+        payload["model"] = name
+    body = json.dumps(payload).encode()
     try:
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {key}"},
+        )
         with _opener.open(req, timeout=timeout) as r:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:  # pragma: no cover - network
@@ -187,14 +269,14 @@ def _decide_handler(args: Mapping[str, Any], **_: Any) -> str:
 def check_requirements() -> bool:
     """Tools surface only when both the key and endpoint are scoped/configured."""
     try:
-        return bool(_get_secret("AZURE_FOUNDRY_API_KEY")) and bool(_base_url())
+        return bool(_get_secret("SYSTEMONE_API_KEY")) and bool(_base_url())
     except Exception:
         return False
 
 
 def register_tools(ctx) -> None:  # noqa: ANN001
-    common = dict(toolset="ms-decision", check_fn=check_requirements,
-                  requires_env=["AZURE_FOUNDRY_API_KEY", "AZURE_FOUNDRY_BASE_URL"])
+    common = dict(toolset="systemone", check_fn=check_requirements,
+                  requires_env=["SYSTEMONE_API_KEY", "SYSTEMONE_BASE_URL"])
     str_prop = lambda d: {"type": "string", "description": d}  # noqa: E731
 
     ctx.register_tool(
@@ -210,7 +292,7 @@ def register_tools(ctx) -> None:  # noqa: ANN001
             }, "required": ["state", "question"]},
         },
         handler=lambda args, **kw: _noul_handler(args, **kw),
-        description="Microsoft-Decision-1 yes/no probability",
+        description="System One (glide-27b) yes/no probability",
         emoji="⚖️",
         **common,
     )
@@ -227,7 +309,7 @@ def register_tools(ctx) -> None:  # noqa: ANN001
             }, "required": ["state", "question", "options"]},
         },
         handler=lambda args, **kw: _choice_handler(args, **kw),
-        description="Microsoft-Decision-1 fixed-set choice",
+        description="System One (glide-27b) fixed-set choice",
         emoji="🧭",
         **common,
     )
@@ -243,7 +325,7 @@ def register_tools(ctx) -> None:  # noqa: ANN001
             }, "required": ["state", "question", "levels"]},
         },
         handler=lambda args, **kw: _score_handler(args, **kw),
-        description="Microsoft-Decision-1 ordered-scale score",
+        description="System One (glide-27b) ordered-scale score",
         emoji="📊",
         **common,
     )
@@ -258,7 +340,7 @@ def register_tools(ctx) -> None:  # noqa: ANN001
             }, "required": ["state", "questions"]},
         },
         handler=lambda args, **kw: _decide_handler(args, **kw),
-        description="Microsoft-Decision-1 batched typed decisions",
+        description="System One (glide-27b) batched typed decisions",
         emoji="🧠",
         **common,
     )
@@ -310,7 +392,7 @@ def _local_approval_summary(tool_name: str, args: Mapping[str, Any]) -> str:
     Hermes's secret redactor is forced on for this boundary even when global
     output redaction is disabled. The user must see the *whole* action; a
     truncated command could hide a destructive suffix. This description is
-    consumed by the local approval UI, not included in the Azure request.
+    consumed by the local approval UI, not included in the decision request.
     """
     from agent.redact import redact_sensitive_text
 
@@ -322,9 +404,10 @@ def _local_approval_summary(tool_name: str, args: Mapping[str, Any]) -> str:
 def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[str, Any]]:
     """Escalate known-risk operations to Hermes's human approval gate.
 
-    Only allowlisted operation names, never raw arguments, are sent to Azure.
-    The score is advisory; errors and malformed responses do not imply allow.
-    Human approval is host-enforced and subject to Hermes's own bypass modes.
+    Only allowlisted operation names, never raw arguments, are sent to the
+    decision server. The score is advisory; errors and malformed responses do
+    not imply allow. Human approval is host-enforced and subject to Hermes's
+    own bypass modes.
     """
     if not _GATE_ENABLED:
         return None
@@ -356,26 +439,26 @@ def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[st
         p_safe = None  # unavailable / malformed is ambiguous, not permission to bypass
 
     if _GATE_MODE not in ("approve", "block"):
-        return {"action": "block", "message": "[ms-decision-gate] invalid gate mode"}
+        return {"action": "block", "message": "[systemone-gate] invalid gate mode"}
     # The classifier sees no raw arguments, so it cannot prove an operation
     # safe. Every tool in the explicit risk set requires human approval;
     # the remote score is advisory and may additionally hard-block in block mode.
     if p_safe is None or p_safe < _BLOCK_THRESHOLD:
         message = (
-            f"[ms-decision-gate] {tool_name}: decision unavailable or below "
+            f"[systemone-gate] {tool_name}: decision unavailable or below "
             "the configured safety threshold; human approval required."
         )
     else:
         message = (
-            f"[ms-decision-gate] {tool_name}: model signal is advisory "
+            f"[systemone-gate] {tool_name}: model signal is advisory "
             "(arguments stayed local); human approval required."
         )
     # The full proposed action is shown only to the local human approval UI.
-    # Never place it in the Azure state or a persistent allowlist key.
+    # Never place it in the decision-server state or a persistent allowlist key.
     try:
         message += "\n" + _local_approval_summary(tool_name, args)
     except Exception:
-        return {"action": "block", "message": "[ms-decision-gate] cannot display proposed action for approval"}
+        return {"action": "block", "message": "[systemone-gate] cannot display proposed action for approval"}
     if _GATE_MODE == "block" and (p_safe is None or p_safe < _BLOCK_THRESHOLD):
         return {"action": "block", "message": message}
     # Approval caches must be specific to the full call, not just the tool
@@ -384,8 +467,8 @@ def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[st
         serialized_args = json.dumps([tool_name, args], sort_keys=True, default=str).encode()
     except (TypeError, ValueError, RecursionError):
         # No stable per-call identity -> do not permit an approval cache hit.
-        return {"action": "block", "message": "[ms-decision-gate] cannot fingerprint tool arguments"}
-    rule_key = "ms-decision:" + hmac.new(
+        return {"action": "block", "message": "[systemone-gate] cannot fingerprint tool arguments"}
+    rule_key = "systemone:" + hmac.new(
         _RULE_KEY_SECRET, serialized_args, hashlib.sha256,
     ).hexdigest()
     return {"action": "approve", "message": message, "rule_key": rule_key}

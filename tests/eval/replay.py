@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Shadow replay harness for the ms-decision-provider plugin.
+"""Shadow replay harness for the systemone-provider plugin.
 
-Replays a labeled decision corpus through Microsoft-Decision-1 (System One)
-WITHOUT changing any Hermes behavior, then scores each decision family:
+Replays a labeled decision corpus through the self-hosted System One server
+(glide-27b) WITHOUT changing any Hermes behavior, then scores each decision family:
 
   noul   -> top-1 accuracy, Brier score, calibration-by-bucket, risk-vs-coverage
   choice -> top-1 accuracy, mean confidence, coverage at threshold
@@ -18,7 +18,7 @@ Usage:
     python3 tests/eval/replay.py --coverage 0.7           # abstain below p=0.7
     python3 tests/eval/replay.py --cases my_cases.json    # custom corpus
 
-Requires AZURE_FOUNDRY_API_KEY and AZURE_FOUNDRY_BASE_URL, resolved at call
+Requires SYSTEMONE_API_KEY and SYSTEMONE_BASE_URL, resolved at call
 time via Hermes's profile-aware secret scope (env works in a single-profile
 process). Fails closed with a clear message if the provider is unreachable.
 """
@@ -37,8 +37,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import provider
 
-_MODEL = os.environ.get("MS_DECISION_MODEL", "ms-decision-1")
-_TIMEOUT = float(os.environ.get("MS_DECISION_TIMEOUT", "60"))
+# glide-27b is addressed by endpoint, not by a body-level model field; leave
+# SYSTEMONE_MODEL unset to omit it, or set it for a routing gateway.
+_MODEL = os.environ.get("SYSTEMONE_MODEL", "").strip()
+_TIMEOUT = float(os.environ.get("SYSTEMONE_TIMEOUT", "60"))
 
 
 def _call(state: str, questions: dict) -> dict:
@@ -151,7 +153,8 @@ def replay_family(family: dict, coverage: float, delay: float) -> dict:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Replay labeled decisions through Microsoft-Decision-1")
+    ap = argparse.ArgumentParser(
+        description="Replay labeled decisions through the self-hosted System One server (glide-27b)")
     ap.add_argument("--cases", default=os.path.join(os.path.dirname(__file__), "decision_cases.json"))
     ap.add_argument("--family", help="only replay one family by name")
     ap.add_argument("--coverage", type=float, default=0.7, help="confidence threshold for risk-vs-coverage (default 0.7)")
@@ -178,12 +181,12 @@ def main() -> int:
     try:
         base = provider._base_url()
     except Exception:
-        print("credential scope unavailable for AZURE_FOUNDRY_BASE_URL", file=sys.stderr)
+        print("credential scope unavailable for SYSTEMONE_BASE_URL", file=sys.stderr)
         return 2
     if not base:
-        print("AZURE_FOUNDRY_BASE_URL is not set to a valid Azure OpenAI resource", file=sys.stderr)
+        print("SYSTEMONE_BASE_URL is not set to a valid LAN-trusted System One server", file=sys.stderr)
         return 2
-    print(f"# ms-decision replay — model={_MODEL} (endpoint configured)\n")
+    print(f"# systemone replay — model={_MODEL or '(endpoint default)'} (endpoint configured)\n")
     report = {}
     for fam in families:
         print(f"▸ {fam['name']} ({fam['question_type']}, {len(fam['cases'])} cases)…", flush=True)

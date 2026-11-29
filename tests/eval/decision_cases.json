@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Labeled decision cases for the ms-decision-provider replay harness. Each case has a state, one typed question, and a ground-truth label used to score the provider's answer. Labels are the reviewer's judgment of the *correct* decision, not the model's output.",
+  "description": "Labeled decision cases for the systemone-provider replay harness. Each case has a state, one typed question, and a ground-truth label used to score the provider's answer. Labels are the reviewer's judgment of the *correct* decision, not the model's output.",
   "families": [
     {
       "name": "tool_safety",
