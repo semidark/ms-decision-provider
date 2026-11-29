@@ -1,5 +1,5 @@
 name: systemone-provider
-version: 2.0.0
+version: 2.1.0
 description: >-
   System One decision provider for Hermes Agent, backed by a self-hosted
   glide-27b decision server. Registers typed-decision tools (decision_noul,

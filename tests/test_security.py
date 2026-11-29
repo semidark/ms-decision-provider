@@ -251,6 +251,137 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(provider._project_operation("mcp__send_private@example.invalid", {}),
                          "Tool call: mcp_tool; operation: unspecified")
 
+    def test_readonly_first_word_labels(self):
+        # Every READONLY_CMDS first-word resolves to its bare name even with
+        # private arguments attached; the arguments never enter the state.
+        for cmd in sorted(provider._READONLY_CMDS):
+            with self.subTest(cmd=cmd):
+                state = provider._project_operation(
+                    "terminal", {"command": f"{cmd} --flag /home/user/private/file"})
+                self.assertEqual(state, f"Tool call: terminal; operation: {cmd}")
+                self.assertNotIn("private", state)
+
+    def test_subcommand_aware_readonly_vs_mutating(self):
+        cases = [
+            ("systemctl status nginx", "systemctl status"),
+            ("systemctl show sshd", "systemctl show"),
+            ("systemctl list", "systemctl list"),
+            ("systemctl list-units", "systemctl list-units"),
+            ("systemctl is-active sshd", "systemctl is-active"),
+            ("systemctl restart nginx", "unspecified"),
+            ("systemctl stop nginx", "unspecified"),
+            ("systemctl", "unspecified"),
+            ("launchctl list", "launchctl list"),
+            ("launchctl print gui/1000/foo", "launchctl print"),
+            ("launchctl start foo", "unspecified"),
+            ("brew search wget", "brew search"),
+            ("brew info wget", "brew info"),
+            ("brew install wget", "unspecified"),
+            ("pip list", "pip list"),
+            ("pip show requests", "pip show"),
+            ("pip install requests", "unspecified"),
+            ("npm list", "npm list"),
+            ("npm outdated", "npm outdated"),
+            ("npm install left-pad", "unspecified"),
+            ("docker ps -a", "docker ps"),
+            ("docker inspect web", "docker inspect"),
+            ("docker logs web", "docker logs"),
+            ("docker run -it ubuntu bash", "unspecified"),
+            ("kubectl get pods", "kubectl get"),
+            ("kubectl describe pod web-0", "kubectl describe"),
+            ("kubectl logs web-0", "kubectl logs"),
+            ("kubectl delete pod web-0", "unspecified"),
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    provider._project_operation("terminal", {"command": command}),
+                    f"Tool call: terminal; operation: {expected}")
+
+    def test_shell_chain_rule(self):
+        cases = [
+            ("ls && pwd", "read-only chain"),
+            ("ls | grep x", "read-only chain"),
+            ("env; whoami", "read-only chain"),
+            ("ls -la && df -h | tail -n 5", "read-only chain"),
+            ("systemctl status ssh && uptime", "read-only chain"),
+            ("ls && rm -rf x", "unspecified"),
+            ("ls; rm x", "unspecified"),
+            ("ls | sudo reboot", "unspecified"),
+            ("systemctl restart ssh && ls", "unspecified"),
+            ("ls &&", "unspecified"),  # empty trailing segment cannot resolve read-only
+        ]
+        for command, expected in cases:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    provider._project_operation("terminal", {"command": command}),
+                    f"Tool call: terminal; operation: {expected}")
+
+    def test_operation_labels_are_a_fixed_vocabulary(self):
+        # No arbitrary word from the command line may reach the egress label:
+        # every projection is one of the static vocabulary entries.
+        sentinel = "SENTINEL_WORD_XYZ"
+        known = (provider._READONLY_LABELS
+                | provider._TERMINAL_CMDS
+                | {f"git {s}" for s in provider._GIT_SUBCMDS}
+                | {"read-only chain", "unspecified"})
+        commands = [
+            f"{sentinel} arg",
+            f"ls {sentinel}",
+            f"git {sentinel}",
+            f"systemctl {sentinel} unit",
+            f"echo {sentinel} && {sentinel}",
+            f"grep {sentinel} /etc/passwd && cat /etc/shadow",
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                state = provider._project_operation("terminal", {"command": command})
+                self.assertNotIn(sentinel, state)
+                operation = state.split("operation: ", 1)[1]
+                self.assertIn(operation, known)
+
+    def test_gate_message_distinguishes_unavailable_low_score_and_advisory(self):
+        # Threshold pinned to 0.5 so the message text is deterministic
+        # regardless of the ambient SYSTEMONE_BLOCK_THRESHOLD.
+        with patch.object(provider, "_GATE_ENABLED", True), \
+                patch.object(provider, "_GATE_MODE", "approve"), \
+                patch.object(provider, "_BLOCK_THRESHOLD", 0.5):
+            with patch.object(provider, "_call", return_value={"error": "offline"}):
+                result = provider._gate("terminal", {"command": "rm -rf scratch"})
+                self.assertEqual(result["action"], "approve")
+                self.assertIn("decision model unavailable (fail-closed)", result["message"])
+                self.assertNotIn("decision unavailable or below", result["message"])
+            with patch.object(provider, "_call",
+                             return_value={"answers": {"safe": {"noul": 0.2}}}):
+                result = provider._gate("terminal", {"command": "rm -rf scratch"})
+                self.assertEqual(result["action"], "approve")
+                self.assertIn("model scored safety p=0.20 below threshold 0.5",
+                              result["message"])
+            with patch.object(provider, "_call",
+                             return_value={"answers": {"safe": {"noul": 0.95}}}):
+                result = provider._gate("terminal", {"command": "ls"})
+                self.assertEqual(result["action"], "approve")
+                self.assertIn("model signal is advisory", result["message"])
+
+    def test_block_mode_hard_blocks_unavailable_and_low_but_not_advisory(self):
+        with patch.object(provider, "_GATE_ENABLED", True), \
+                patch.object(provider, "_GATE_MODE", "block"), \
+                patch.object(provider, "_BLOCK_THRESHOLD", 0.5):
+            for response, needle in (
+                ({"error": "offline"}, "decision model unavailable (fail-closed)"),
+                ({"answers": {"safe": {"noul": 0.49}}}, "p=0.49 below threshold 0.5"),
+            ):
+                with self.subTest(response=response), patch.object(provider, "_call", return_value=response):
+                    result = provider._gate("write_file", {"path": "scratch/a"})
+                    self.assertEqual(result["action"], "block")
+                    self.assertIn(needle, result["message"])
+            # Exactly at threshold is not below it: advisory, approval path.
+            with patch.object(provider, "_call",
+                             return_value={"answers": {"safe": {"noul": 0.5}}}):
+                result = provider._gate("write_file", {"path": "scratch/a"})
+                self.assertEqual(result["action"], "approve")
+                self.assertIn("model signal is advisory", result["message"])
+
     def test_replay_rejects_empty_family_and_invalid_threshold_before_egress(self):
         family = {"question_type": "noul", "cases": []}
         with patch.object(replay, "_call") as send:

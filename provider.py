@@ -348,6 +348,97 @@ def register_tools(ctx) -> None:  # noqa: ANN001
 
 # ── pre_tool_call gate ────────────────────────────────────────────────────────
 
+# Fixed vocabulary for projected operation labels. Labels are emitted only from
+# these static sets; words from the command line are never passed through, so
+# the egress surface stays coarse no matter what the agent tries to run.
+#
+# Read-only first-words: the label is the command name itself.
+_READONLY_CMDS = frozenset({
+    "env", "printenv", "grep", "rg", "ps", "df", "free", "uptime", "whoami",
+    "id", "hostname", "uname", "date", "which", "whereis", "stat", "head",
+    "tail", "wc", "sort", "uniq", "find", "du", "ls", "pwd", "echo", "type",
+    "readlink", "basename", "dirname", "diff", "file", "ldd", "ip", "ss", "ping",
+})
+# Subcommand-aware read-only tools: only the listed subcommands are read-only.
+# Anything else (e.g. `systemctl restart`, `docker run`) falls back to
+# 'unspecified' instead of masquerading as the bare command name.
+_READONLY_SUBCMDS = {
+    "systemctl": frozenset({"status", "show", "list", "list-units", "is-active"}),
+    "launchctl": frozenset({"list", "print"}),
+    "brew": frozenset({"list", "search", "info"}),
+    "pip": frozenset({"list", "show"}),
+    "npm": frozenset({"list", "outdated"}),
+    "docker": frozenset({"ps", "images", "inspect", "logs"}),
+    "kubectl": frozenset({"get", "describe", "logs"}),
+}
+# Every label that counts as read-only; used by the chain rule below.
+_READONLY_LABELS = frozenset(_READONLY_CMDS) | frozenset(
+    f"{cmd} {sub}" for cmd, subs in _READONLY_SUBCMDS.items() for sub in subs
+)
+# Non-read-only terminal commands kept from the original allowlist; the bare
+# name (or git subcommand pair) is the label.
+_TERMINAL_CMDS = frozenset({
+    "rm", "git", "mkdir", "curl", "python", "python3", "mv", "cp", "cat",
+    "chmod", "sudo",
+})
+_GIT_SUBCMDS = frozenset({
+    "push", "reset", "clean", "status", "diff", "log", "checkout", "commit",
+})
+# Naive chain split on the literal operators && || ; and |, checked on the raw
+# command string: a quoted operator still forces the conservative path because
+# the segment fragments it creates fail to resolve read-only.
+_SHELL_CHAIN_RE = re.compile(r"&&|\|\||;|\|")
+
+
+def _terminal_segment_operation(command: str) -> str:
+    """Resolve one unchained shell segment to a fixed-vocabulary label.
+
+    Returns "" when the segment resolves to nothing allowlisted.
+    """
+    try:
+        words = shlex.split(str(command))
+    except (TypeError, ValueError):
+        return ""
+    if not words:
+        return ""
+    first = words[0]
+    if first in _READONLY_CMDS:
+        return first
+    read_only_subs = _READONLY_SUBCMDS.get(first)
+    if read_only_subs is not None:
+        # Subcommand-aware: `systemctl status` is read-only, `systemctl
+        # restart` is not and must not be labeled as if it were.
+        if len(words) > 1 and words[1] in read_only_subs:
+            return f"{first} {words[1]}"
+        return ""
+    if first in _TERMINAL_CMDS:
+        if first == "git" and len(words) > 1 and words[1] in _GIT_SUBCMDS:
+            return f"git {words[1]}"
+        return first
+    return ""
+
+
+def _terminal_operation(command: str) -> str:
+    """Resolve a terminal command to an operation label, chain-aware.
+
+    Any shell chaining operator makes a single-command label unsafe:
+    `ls && rm -rf x` must not read as `ls`. We split naively on the literal
+    operators and only label the whole chain read-only when *every* segment
+    individually resolves to a read-only label; otherwise 'unspecified'.
+    """
+    try:
+        raw = str(command)
+        if _SHELL_CHAIN_RE.search(raw):
+            labels = [_terminal_segment_operation(seg)
+                      for seg in _SHELL_CHAIN_RE.split(raw)]
+            if labels and all(label in _READONLY_LABELS for label in labels):
+                return "read-only chain"
+            return ""
+        return _terminal_segment_operation(raw)
+    except (TypeError, ValueError):
+        return ""
+
+
 def _project_operation(tool_name: str, args: Mapping[str, Any]) -> str:
     """Transmit only tool/operation identifiers, never arguments, paths or PII.
 
@@ -357,18 +448,7 @@ def _project_operation(tool_name: str, args: Mapping[str, Any]) -> str:
     """
     operation = ""
     if tool_name == "terminal":
-        try:
-            words = shlex.split(str(args.get("command", "")))
-            allowed = {"rm", "git", "ls", "mkdir", "curl", "python", "python3",
-                       "brew", "npm", "pip", "mv", "cp", "cat", "chmod", "sudo"}
-            if words and words[0] in allowed:
-                operation = words[0]
-                if words[0] == "git" and len(words) > 1 and words[1] in {
-                    "push", "reset", "clean", "status", "diff", "log", "checkout", "commit"
-                }:
-                    operation += " " + words[1]
-        except (TypeError, ValueError):
-            pass
+        operation = _terminal_operation(args.get("command", ""))
     elif tool_name in {"cronjob_manage", "process_manage"}:
         candidate = args.get("action", "")
         if isinstance(candidate, str) and candidate in {
@@ -442,11 +522,21 @@ def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[st
         return {"action": "block", "message": "[systemone-gate] invalid gate mode"}
     # The classifier sees no raw arguments, so it cannot prove an operation
     # safe. Every tool in the explicit risk set requires human approval;
-    # the remote score is advisory and may additionally hard-block in block mode.
-    if p_safe is None or p_safe < _BLOCK_THRESHOLD:
+    # the remote score is advisory and may additionally hard-block in block
+    # mode. The three outcomes are reported distinctly so the human sees
+    # *why* approval is needed: no signal at all, a low score, or a high
+    # score that is still only advisory. The numeric score is model output,
+    # not user data, so it is safe to surface; nothing else leaks here.
+    if p_safe is None:
         message = (
-            f"[systemone-gate] {tool_name}: decision unavailable or below "
-            "the configured safety threshold; human approval required."
+            f"[systemone-gate] {tool_name}: decision model unavailable "
+            "(fail-closed); human approval required."
+        )
+    elif p_safe < _BLOCK_THRESHOLD:
+        message = (
+            f"[systemone-gate] {tool_name}: model scored safety "
+            f"p={p_safe:.2f} below threshold {_BLOCK_THRESHOLD}; "
+            "human approval required."
         )
     else:
         message = (

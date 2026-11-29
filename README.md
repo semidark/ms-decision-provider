@@ -46,6 +46,35 @@ When `SYSTEMONE_GATE=1`, a `pre_tool_call` hook sends **only a fixed tool name a
 
 `approve` uses Hermes's approval path, including its configured session/permanent allowlist, cron and single-query policies, and explicit yolo bypasses. An approval rule key is scoped to the full call via a per-process HMAC, rather than the tool name alone; a process restart invalidates previously cached rules. Users who require hard denial should select `SYSTEMONE_GATE_MODE=block` and review Hermes's own approval settings. For this plugin, only the four typed decision tools explicitly send caller-supplied `state`/`questions` text to the decision server. Do not put secrets or PII in those inputs unless the destination is authorized for them.
 
+#### Escalation messages
+
+The escalation message distinguishes *why* approval is required, instead of one conflated string:
+
+| Case | Condition | Message |
+|------|-----------|---------|
+| **Model unavailable** | `p_safe` is `None` (call failed / malformed response) | `[systemone-gate] <tool>: decision model unavailable (fail-closed); human approval required.` |
+| **Below threshold** | `p_safe < SYSTEMONE_BLOCK_THRESHOLD` | `[systemone-gate] <tool>: model scored safety p=<X.XX> below threshold <T>; human approval required.` |
+| **Advisory** | `p_safe >= SYSTEMONE_BLOCK_THRESHOLD` | `[systemone-gate] <tool>: model signal is advisory (arguments stayed local); human approval required.` |
+
+In all three cases the call still requires human approval in `approve` mode. In `block` mode the first two cases (unavailable, below threshold) **hard-block**; the advisory case proceeds to approval. The numeric score is model output, not user data, so it is safe to surface; nothing beyond it leaks.
+
+#### Read-only operation labels
+
+Common read-only commands used to fall through to `operation: unspecified`, which glide scores around `0.55` — making harmless reads look ambiguous. The gate now projects a fixed read-only vocabulary:
+
+- **Read-only first-words** (label = the command name): `env`, `printenv`, `grep`, `rg`, `ps`, `df`, `free`, `uptime`, `whoami`, `id`, `hostname`, `uname`, `date`, `which`, `whereis`, `stat`, `head`, `tail`, `wc`, `sort`, `uniq`, `find`, `du`, `ls`, `pwd`, `echo`, `type`, `readlink`, `basename`, `dirname`, `diff`, `file`, `ldd`, `ip`, `ss`, `ping`.
+- **Subcommand-aware read-only** — label = `<cmd> <subcmd>`, **only** for the listed subcommands; any other subcommand falls back to `unspecified` (never the bare command name, so `systemctl restart` is not labeled as if read-only):
+  - `systemctl`: `status`, `show`, `list`, `list-units`, `is-active`
+  - `launchctl`: `list`, `print`
+  - `brew`: `list`, `search`, `info`
+  - `pip`: `list`, `show`
+  - `npm`: `list`, `outdated`
+  - `docker`: `ps`, `images`, `inspect`, `logs`
+  - `kubectl`: `get`, `describe`, `logs`
+- **Chained commands** — if the command contains any shell chaining operator (`&&`, `||`, `;`, `|`), the whole chain is labeled `read-only chain` **only when every segment individually resolves to a read-only label**; otherwise `unspecified`. This stops `ls && rm -rf /` from being labeled `ls`.
+
+The label is always drawn from this static allowlist — arbitrary words from the command line are never passed through, preserving the coarse-label privacy property. The existing destructive/other allowlist (`rm`, `git push`, `sudo`, `mv`, `cp`, `chmod`, `curl`, `python`, `python3`, `mkdir`, `cat`, and the `git` subcommand pairs) is unchanged.
+
 ### Shadow replay harness (`tests/eval/`)
 
 `tests/eval/replay.py` replays a labeled decision corpus through the provider **without changing Hermes behavior** and scores each family independently — the RFC's shadow-mode / evaluation acceptance criterion. See [`tests/eval/README.md`](tests/eval/README.md).
