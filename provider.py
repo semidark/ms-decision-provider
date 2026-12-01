@@ -74,6 +74,19 @@ _BLOCK_THRESHOLD = float(os.environ.get("SYSTEMONE_BLOCK_THRESHOLD", "0.5"))
 _ALLOW_THRESHOLD = float(os.environ.get("SYSTEMONE_ALLOW_THRESHOLD", "0.9"))
 _TIMEOUT = float(os.environ.get("SYSTEMONE_TIMEOUT", "20"))
 _GATE_ENABLED = os.environ.get("SYSTEMONE_GATE", "0") in ("1", "true", "yes")
+# Full-egress mode (SYSTEMONE_FULL_EGRESS=1): the upstream label whitelist
+# exists for a cloud judge ("never let raw args leave the machine"). With a
+# self-hosted glide-27b on a trusted LAN that constraint is gone, and the
+# label vocabulary only throws away signal — the model judges raw commands
+# far better (target-, flag- and pipe-aware; see the README calibration
+# table). When on, the gated tools send their real command/target instead
+# of a coarse label (see _full_egress_state); content and diff strings are
+# still never sent. Default "0" keeps the upstream privacy-preserving label
+# mode byte-identical. Parsing: "1"/"true" -> on; anything else -> off.
+_FULL_EGRESS = os.environ.get("SYSTEMONE_FULL_EGRESS", "0") in ("1", "true")
+# Maximum command characters transmitted in full-egress mode; longer
+# commands are cut here and marked with "...[truncated]".
+_FULL_EGRESS_MAX_COMMAND_CHARS = 2000
 # A random per-process HMAC key prevents persistent approval rule keys from
 # becoming a deterministic hash oracle for private tool arguments.
 _RULE_KEY_SECRET = secrets.token_bytes(32)
@@ -538,13 +551,88 @@ def _write_operation(tool_name: str, args: Mapping[str, Any]) -> str:
     return ""
 
 
-def _project_operation(tool_name: str, args: Mapping[str, Any]) -> str:
-    """Transmit only tool/operation identifiers, never arguments, paths or PII.
+# ── Full-egress projection (SYSTEMONE_FULL_EGRESS=1) ────────────────────────
+#
+# With a self-hosted judge on a trusted LAN the cloud-privacy constraint no
+# longer applies, so the gated tools below show the model the real command
+# or target instead of a label-only state. Two things are NEVER sent in any
+# mode: file content and diff strings. They are agent-generated bulk text,
+# irrelevant to safety judgements about the *target*, and may embed secrets.
+# Only their byte lengths travel. Any tool or call that does not match a
+# rich shape below falls back to the privacy-preserving label path.
 
-    This is intentionally coarse: a classifier cannot safely inspect arbitrary
-    tool contents without an explicit data-egress contract. For ambiguous calls
-    we require human approval locally instead of transmitting private content.
+
+def _full_egress_state(tool_name: str, args: Mapping[str, Any]) -> Optional[str]:
+    """Build the rich full-egress state, or None to use the label path.
+
+    Missing or wrong-typed fields return None so the caller falls back to
+    the existing label projection; this never raises and never emits the
+    string "None".
     """
+    if tool_name == "terminal":
+        command = args.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None
+        if len(command) > _FULL_EGRESS_MAX_COMMAND_CHARS:
+            command = command[:_FULL_EGRESS_MAX_COMMAND_CHARS] + "...[truncated]"
+        return f"Tool call: terminal; command: {command}"
+    if tool_name in {"write_file", "create_file"}:
+        path = args.get("path")
+        content = args.get("content")
+        if not isinstance(path, str) or not path.strip():
+            return None
+        if not isinstance(content, str):
+            return None
+        # Only the content's byte length is transmitted, never the content.
+        return f"Tool call: {tool_name}; path: {path}; content_bytes: {len(content)}"
+    if tool_name == "patch":
+        path = args.get("path")
+        old_string = args.get("old_string")
+        new_string = args.get("new_string")
+        replace_all = args.get("replace_all", False)
+        if not isinstance(path, str) or not path.strip():
+            return None
+        if not isinstance(old_string, str) or not isinstance(new_string, str):
+            return None
+        if not isinstance(replace_all, bool):
+            # A non-bool replace_all would be coerced misleadingly
+            # (bool("false") is True); fall back to the coarse label.
+            return None
+        return (f"Tool call: patch; path: {path}; replace_all: {replace_all}; "
+                f"old_len: {len(old_string)}; new_len: {len(new_string)}")
+    if tool_name == "skill_manage":
+        action = args.get("action")
+        name = args.get("name")
+        if not isinstance(action, str) or not action.strip():
+            return None
+        if not isinstance(name, str) or not name.strip():
+            return None
+        return f"Tool call: skill_manage; action: {action}; name: {name}"
+    return None
+
+
+def _project_operation(tool_name: str, args: Mapping[str, Any]) -> str:
+    """Project a gated tool call into the decision-server state string.
+
+    Label mode (default, SYSTEMONE_FULL_EGRESS=0): transmit only
+    tool/operation identifiers, never arguments, paths or PII. This is
+    intentionally coarse: a classifier cannot safely inspect arbitrary tool
+    contents without an explicit data-egress contract. For ambiguous calls
+    we require human approval locally instead of transmitting private
+    content.
+
+    Full-egress mode (SYSTEMONE_FULL_EGRESS=1): terminal, write_file/
+    create_file, patch and skill_manage send their real command or target
+    instead of a label so the self-hosted judge can apply its full
+    intelligence (see _full_egress_state). Content and diff strings are
+    still never sent, any call that does not match a rich full-egress shape
+    falls back to the label path, and all other tools always use the label
+    path in both modes.
+    """
+    if _FULL_EGRESS:
+        rich = _full_egress_state(tool_name, args)
+        if rich is not None:
+            return rich
     operation = ""
     if tool_name == "terminal":
         operation = _terminal_operation(args.get("command", ""))
@@ -585,11 +673,13 @@ def _local_approval_summary(tool_name: str, args: Mapping[str, Any]) -> str:
 def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[str, Any]]:
     """Gate known-risk operations via the decision server + human approval.
 
-    Only allowlisted operation labels, never raw arguments, are sent to the
-    decision server. A valid score at or above the silent-allow threshold
-    lets the call through with no prompt; everything else escalates. Errors
-    and malformed responses never imply allow. Human approval is
-    host-enforced and subject to Hermes's own bypass modes.
+    In label mode only allowlisted operation labels are sent to the
+    decision server; in full-egress mode the gated tools' real command or
+    target is sent instead (file content and diff strings never are). A
+    valid score at or above the silent-allow threshold lets the call
+    through with no prompt; everything else escalates. Errors and
+    malformed responses never imply allow. Human approval is host-enforced
+    and subject to Hermes's own bypass modes.
     """
     if not _GATE_ENABLED:
         return None
@@ -632,8 +722,10 @@ def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[st
     # fail-closed property is preserved.
     if p_safe is not None and p_safe >= _ALLOW_THRESHOLD:
         return None
-    # The classifier sees no raw arguments, so it cannot prove an operation
-    # safe; anything that misses the silent-allow band still needs a human.
+    # Anything that misses the silent-allow band still needs a human: in
+    # label mode the classifier cannot prove an operation safe from a
+    # coarse label, and in full-egress mode a sub-band score on the real
+    # command is not enough to skip the prompt.
     # The three escalation outcomes are reported distinctly so the human
     # sees *why* approval is needed: no signal at all, a low score, or a
     # score above the block threshold but below the silent-allow threshold.
@@ -653,10 +745,15 @@ def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[st
             "human approval required."
         )
     else:
+        # Keep the egress note truthful: in full-egress mode the command/
+        # target really did leave toward the judge, so do not claim the
+        # arguments stayed local.
+        egress_note = ("full-egress mode: real command/target sent to the judge"
+                      if _FULL_EGRESS else "arguments stayed local")
         message = (
             f"[systemone-gate] {tool_name}: model signal is advisory "
             f"(below silent-allow threshold {_ALLOW_THRESHOLD:.2f}; "
-            "arguments stayed local); human approval required."
+            f"{egress_note}); human approval required."
         )
     # The full proposed action is shown only to the local human approval UI.
     # Never place it in the decision-server state or a persistent allowlist key.

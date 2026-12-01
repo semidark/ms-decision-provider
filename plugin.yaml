@@ -1,12 +1,14 @@
 name: systemone-provider
-version: 2.2.0
+version: 2.3.0
 description: >-
   System One decision provider for Hermes Agent, backed by a self-hosted
   glide-27b decision server. Registers typed-decision tools (decision_noul,
   decision_choice, decision_score, decide) and an optional pre_tool_call gate
   that lets high-confidence benign labels pass silently and asks for human
-  approval otherwise. Probabilities are preserved end-to-end so the consumer
-  owns the threshold.
+  approval otherwise. With SYSTEMONE_FULL_EGRESS=1 the gate sends the gated
+  tools' real command/target to the trusted LAN judge instead of a coarse
+  label (file content and diff strings are never sent in any mode).
+  Probabilities are preserved end-to-end so the consumer owns the threshold.
 author: guglxni
 license: MIT
 requires_hermes: ">=0.21"
