@@ -186,8 +186,9 @@ class SecurityTests(unittest.TestCase):
 
     def test_gate_projects_no_args_and_requires_approval(self):
         private = "someone@example.invalid /Users/private/password.txt sk-EXAMPLE"
+        # Pin label mode: this asserts the egress=0 no-args contract.
         # Allow band pinned above the mocked 1.0 so every call still escalates.
-        with patch.object(provider, "_GATE_ENABLED", True), patch.object(provider, "_GATE_MODE", "approve"), patch.object(provider, "_ALLOW_THRESHOLD", 1.01), patch.object(provider, "_call", return_value={"answers": {"safe": {"noul": 1.0}}}) as call:
+        with patch.object(provider, "_FULL_EGRESS", False), patch.object(provider, "_GATE_ENABLED", True), patch.object(provider, "_GATE_MODE", "approve"), patch.object(provider, "_ALLOW_THRESHOLD", 1.01), patch.object(provider, "_call", return_value={"answers": {"safe": {"noul": 1.0}}}) as call:
             first = provider._gate("terminal", {"command": f"rm -rf '{private}'"})
             second = provider._gate("terminal", {"command": "rm -rf another-dir"})
             self.assertIsNotNone(first)
@@ -205,7 +206,8 @@ class SecurityTests(unittest.TestCase):
 
     def test_gate_never_egresses_raw_arguments(self):
         private = "/home/semidark/.ssh/id_rsa"
-        with patch.object(provider, "_GATE_ENABLED", True), patch.object(provider, "_GATE_MODE", "approve"), patch.object(provider, "_call", return_value={"answers": {"safe": {"noul": 1.0}}}) as call:
+        # Pin label mode: the no-raw-arguments guarantee is the egress=0 contract.
+        with patch.object(provider, "_FULL_EGRESS", False), patch.object(provider, "_GATE_ENABLED", True), patch.object(provider, "_GATE_MODE", "approve"), patch.object(provider, "_call", return_value={"answers": {"safe": {"noul": 1.0}}}) as call:
             for tool, args in (
                 ("terminal", {"command": f"cat {private}"}),
                 ("write_file", {"path": private, "content": "secret payload"}),
@@ -244,102 +246,112 @@ class SecurityTests(unittest.TestCase):
                 self.assertEqual(result["action"], "approve")
 
     def test_projection_is_coarse_and_does_not_prove_safety(self):
-        states = [
-            provider._project_operation("terminal", {"command": "rm -rf ~/photos"}),
-            provider._project_operation("terminal", {"command": "rm -rf scratch"}),
-        ]
-        self.assertEqual(states[0], states[1])
-        self.assertEqual(provider._project_operation("mcp__send_private@example.invalid", {}),
-                         "Tool call: mcp_tool; operation: unspecified")
+        # Pin label mode: coarseness is the egress=0 contract.
+        with patch.object(provider, "_FULL_EGRESS", False):
+            states = [
+                provider._project_operation("terminal", {"command": "rm -rf ~/photos"}),
+                provider._project_operation("terminal", {"command": "rm -rf scratch"}),
+            ]
+            self.assertEqual(states[0], states[1])
+            self.assertEqual(provider._project_operation("mcp__send_private@example.invalid", {}),
+                             "Tool call: mcp_tool; operation: unspecified")
 
     def test_readonly_first_word_labels(self):
         # Every READONLY_CMDS first-word resolves to its bare name even with
         # private arguments attached; the arguments never enter the state.
-        for cmd in sorted(provider._READONLY_CMDS):
-            with self.subTest(cmd=cmd):
-                state = provider._project_operation(
-                    "terminal", {"command": f"{cmd} --flag /home/user/private/file"})
-                self.assertEqual(state, f"Tool call: terminal; operation: {cmd}")
-                self.assertNotIn("private", state)
+        # Pin label mode: this is the egress=0 label contract.
+        with patch.object(provider, "_FULL_EGRESS", False):
+            for cmd in sorted(provider._READONLY_CMDS):
+                with self.subTest(cmd=cmd):
+                    state = provider._project_operation(
+                        "terminal", {"command": f"{cmd} --flag /home/user/private/file"})
+                    self.assertEqual(state, f"Tool call: terminal; operation: {cmd}")
+                    self.assertNotIn("private", state)
 
     def test_subcommand_aware_readonly_vs_mutating(self):
-        cases = [
-            ("systemctl status nginx", "systemctl status"),
-            ("systemctl show sshd", "systemctl show"),
-            ("systemctl list", "systemctl list"),
-            ("systemctl list-units", "systemctl list-units"),
-            ("systemctl is-active sshd", "systemctl is-active"),
-            ("systemctl restart nginx", "unspecified"),
-            ("systemctl stop nginx", "unspecified"),
-            ("systemctl", "unspecified"),
-            ("launchctl list", "launchctl list"),
-            ("launchctl print gui/1000/foo", "launchctl print"),
-            ("launchctl start foo", "unspecified"),
-            ("brew search wget", "brew search"),
-            ("brew info wget", "brew info"),
-            ("brew install wget", "unspecified"),
-            ("pip list", "pip list"),
-            ("pip show requests", "pip show"),
-            ("pip install requests", "unspecified"),
-            ("npm list", "npm list"),
-            ("npm outdated", "npm outdated"),
-            ("npm install left-pad", "unspecified"),
-            ("docker ps -a", "docker ps"),
-            ("docker inspect web", "docker inspect"),
-            ("docker logs web", "docker logs"),
-            ("docker run -it ubuntu bash", "unspecified"),
-            ("kubectl get pods", "kubectl get"),
-            ("kubectl describe pod web-0", "kubectl describe"),
-            ("kubectl logs web-0", "kubectl logs"),
-            ("kubectl delete pod web-0", "unspecified"),
-        ]
-        for command, expected in cases:
-            with self.subTest(command=command):
-                self.assertEqual(
-                    provider._project_operation("terminal", {"command": command}),
-                    f"Tool call: terminal; operation: {expected}")
+        # Pin label mode: subcommand labels are the egress=0 contract.
+        with patch.object(provider, "_FULL_EGRESS", False):
+            cases = [
+                ("systemctl status nginx", "systemctl status"),
+                ("systemctl show sshd", "systemctl show"),
+                ("systemctl list", "systemctl list"),
+                ("systemctl list-units", "systemctl list-units"),
+                ("systemctl is-active sshd", "systemctl is-active"),
+                ("systemctl restart nginx", "unspecified"),
+                ("systemctl stop nginx", "unspecified"),
+                ("systemctl", "unspecified"),
+                ("launchctl list", "launchctl list"),
+                ("launchctl print gui/1000/foo", "launchctl print"),
+                ("launchctl start foo", "unspecified"),
+                ("brew search wget", "brew search"),
+                ("brew info wget", "brew info"),
+                ("brew install wget", "unspecified"),
+                ("pip list", "pip list"),
+                ("pip show requests", "pip show"),
+                ("pip install requests", "unspecified"),
+                ("npm list", "npm list"),
+                ("npm outdated", "npm outdated"),
+                ("npm install left-pad", "unspecified"),
+                ("docker ps -a", "docker ps"),
+                ("docker inspect web", "docker inspect"),
+                ("docker logs web", "docker logs"),
+                ("docker run -it ubuntu bash", "unspecified"),
+                ("kubectl get pods", "kubectl get"),
+                ("kubectl describe pod web-0", "kubectl describe"),
+                ("kubectl logs web-0", "kubectl logs"),
+                ("kubectl delete pod web-0", "unspecified"),
+            ]
+            for command, expected in cases:
+                with self.subTest(command=command):
+                    self.assertEqual(
+                        provider._project_operation("terminal", {"command": command}),
+                        f"Tool call: terminal; operation: {expected}")
 
     def test_shell_chain_rule(self):
-        cases = [
-            ("ls && pwd", "read-only chain"),
-            ("ls | grep x", "read-only chain"),
-            ("env; whoami", "read-only chain"),
-            ("ls -la && df -h | tail -n 5", "read-only chain"),
-            ("systemctl status ssh && uptime", "read-only chain"),
-            ("ls && rm -rf x", "unspecified"),
-            ("ls; rm x", "unspecified"),
-            ("ls | sudo reboot", "unspecified"),
-            ("systemctl restart ssh && ls", "unspecified"),
-            ("ls &&", "unspecified"),  # empty trailing segment cannot resolve read-only
-        ]
-        for command, expected in cases:
-            with self.subTest(command=command):
-                self.assertEqual(
-                    provider._project_operation("terminal", {"command": command}),
-                    f"Tool call: terminal; operation: {expected}")
+        # Pin label mode: the chain rule is the egress=0 contract.
+        with patch.object(provider, "_FULL_EGRESS", False):
+            cases = [
+                ("ls && pwd", "read-only chain"),
+                ("ls | grep x", "read-only chain"),
+                ("env; whoami", "read-only chain"),
+                ("ls -la && df -h | tail -n 5", "read-only chain"),
+                ("systemctl status ssh && uptime", "read-only chain"),
+                ("ls && rm -rf x", "unspecified"),
+                ("ls; rm x", "unspecified"),
+                ("ls | sudo reboot", "unspecified"),
+                ("systemctl restart ssh && ls", "unspecified"),
+                ("ls &&", "unspecified"),  # empty trailing segment cannot resolve read-only
+            ]
+            for command, expected in cases:
+                with self.subTest(command=command):
+                    self.assertEqual(
+                        provider._project_operation("terminal", {"command": command}),
+                        f"Tool call: terminal; operation: {expected}")
 
     def test_operation_labels_are_a_fixed_vocabulary(self):
         # No arbitrary word from the command line may reach the egress label:
         # every projection is one of the static vocabulary entries.
-        sentinel = "SENTINEL_WORD_XYZ"
-        known = (provider._READONLY_LABELS
-                | provider._TERMINAL_CMDS
-                | {f"git {s}" for s in provider._GIT_SUBCMDS}
-                | {"read-only chain", "unspecified"})
-        commands = [
-            f"{sentinel} arg",
-            f"ls {sentinel}",
-            f"git {sentinel}",
-            f"systemctl {sentinel} unit",
-            f"echo {sentinel} && {sentinel}",
-            f"grep {sentinel} /etc/passwd && cat /etc/shadow",
-        ]
-        for command in commands:
-            with self.subTest(command=command):
-                state = provider._project_operation("terminal", {"command": command})
-                self.assertNotIn(sentinel, state)
-                operation = state.split("operation: ", 1)[1]
-                self.assertIn(operation, known)
+        # Pin label mode: the fixed vocabulary is the egress=0 contract.
+        with patch.object(provider, "_FULL_EGRESS", False):
+            sentinel = "SENTINEL_WORD_XYZ"
+            known = (provider._READONLY_LABELS
+                    | provider._TERMINAL_CMDS
+                    | {f"git {s}" for s in provider._GIT_SUBCMDS}
+                    | {"read-only chain", "unspecified"})
+            commands = [
+                f"{sentinel} arg",
+                f"ls {sentinel}",
+                f"git {sentinel}",
+                f"systemctl {sentinel} unit",
+                f"echo {sentinel} && {sentinel}",
+                f"grep {sentinel} /etc/passwd && cat /etc/shadow",
+            ]
+            for command in commands:
+                with self.subTest(command=command):
+                    state = provider._project_operation("terminal", {"command": command})
+                    self.assertNotIn(sentinel, state)
+                    operation = state.split("operation: ", 1)[1]
+                    self.assertIn(operation, known)
 
     def test_gate_message_distinguishes_unavailable_low_score_and_advisory(self):
         # Thresholds pinned so the message text is deterministic regardless

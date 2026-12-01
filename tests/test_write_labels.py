@@ -105,9 +105,11 @@ class WriteOperationTests(unittest.TestCase):
 
 class ProjectOperationWriteLabelsTests(unittest.TestCase):
     def setUp(self):
-        patcher = patch.dict(os.environ, _SYNTH_ENV)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # Pin label mode: these tests assert the egress=0 label contract.
+        for patcher in (patch.dict(os.environ, _SYNTH_ENV),
+                       patch.object(provider, "_FULL_EGRESS", False)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_write_tools_no_longer_emit_unspecified(self):
         cases = [
@@ -205,7 +207,9 @@ class SilentAllowBandTests(unittest.TestCase):
 class WriteLabelPrivacyTests(unittest.TestCase):
     def test_egress_state_has_no_path_for_write_tools(self):
         private_path = f"{HOME}/.ssh/id_ed25519"
+        # Pin label mode: no-path-in-egress is the egress=0 contract.
         with patch.dict(os.environ, _SYNTH_ENV), \
+                patch.object(provider, "_FULL_EGRESS", False), \
                 patch.object(provider, "_GATE_ENABLED", True), \
                 patch.object(provider, "_GATE_MODE", "approve"), \
                 patch.object(provider, "_ALLOW_THRESHOLD", 0.9), \
