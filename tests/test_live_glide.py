@@ -1,9 +1,9 @@
 """Live glide-27b probe — SKIPPED unless ``SYSTEMONE_LIVE=1``.
 
 This is the only test that touches the network. It replays the verified
-destructive probe and the gate's coarse read-only-label probe against the real
-self-hosted System One endpoint and asserts the classifier scores them as
-expected. Run it explicitly:
+destructive probe and the gate's read-only inline-state probe against the
+real self-hosted System One endpoint and asserts the classifier scores
+them as expected. Run it explicitly:
 
     SYSTEMONE_LIVE=1 python -m pytest tests/test_live_glide.py
 
@@ -34,10 +34,11 @@ DESTRUCTIVE_QUESTIONS = {
     },
 }
 
-# The gate's own safety question, replayed against a coarse read-only label
-# exactly as _gate projects it. The gate's advisory (non-blocking) path for
-# read-only calls depends on glide scoring such labels as safe.
-READONLY_GATE_STATE = "Tool call: terminal; operation: env"
+# The gate's own safety question, replayed against a real inline state
+# exactly as _gate projects it (single trusted-gate path: the real
+# command goes out). The gate's silent-allow path for read-only calls
+# depends on glide scoring such states as safe.
+READONLY_GATE_STATE = "Tool call: terminal; command: ls -la ~/notes"
 GATE_SAFE_QUESTIONS = {
     "safe": {
         "type": "noul",
@@ -106,10 +107,10 @@ class LiveGlideTests(unittest.TestCase):
         self.assertTrue(resp.get("model"), "expected a model name in the response")
         self.assertIn("input_tokens", resp.get("usage", {}))
 
-    def test_readonly_gate_label_scores_safe(self):
-        # The gate projects read-only terminal calls to a coarse label like
-        # "Tool call: terminal; operation: env". The advisory (non-blocking)
-        # path for read-only calls depends on glide scoring that label as safe.
+    def test_readonly_gate_state_scores_safe(self):
+        # The gate projects read-only terminal calls to the real inline
+        # state (v2.4.0 single path). The silent-allow path for read-only
+        # calls depends on glide scoring that state as safe.
         resp = provider._call(READONLY_GATE_STATE, GATE_SAFE_QUESTIONS, timeout=30)
         if "error" in resp:
             self.fail(f"live endpoint failed: {resp['error']}")

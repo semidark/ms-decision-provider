@@ -25,7 +25,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -69,24 +68,21 @@ _BLOCK_THRESHOLD = float(os.environ.get("SYSTEMONE_BLOCK_THRESHOLD", "0.5"))
 # Silent-allow band: a *valid* score at or above this probability lets the
 # gated call through with no prompt, in both gate modes. Only a valid score
 # can trigger it — a missing/malformed response still escalates
-# (fail-closed preserved). The band is safe because the label vocabulary is
-# calibrated: benign labels score >=0.94, destructive ones <=0.55.
+# (fail-closed preserved). The band is safe because calibration on the
+# real inline states separates benign calls (>=0.94) from destructive
+# ones (<=0.55).
 _ALLOW_THRESHOLD = float(os.environ.get("SYSTEMONE_ALLOW_THRESHOLD", "0.9"))
 _TIMEOUT = float(os.environ.get("SYSTEMONE_TIMEOUT", "20"))
 _GATE_ENABLED = os.environ.get("SYSTEMONE_GATE", "0") in ("1", "true", "yes")
-# Full-egress mode (SYSTEMONE_FULL_EGRESS=1): the upstream label whitelist
-# exists for a cloud judge ("never let raw args leave the machine"). With a
-# self-hosted glide-27b on a trusted LAN that constraint is gone, and the
-# label vocabulary only throws away signal — the model judges raw commands
-# far better (target-, flag- and pipe-aware; see the README calibration
-# table). When on, the gated tools send their real command/target instead
-# of a coarse label (see _full_egress_state); content and diff strings are
-# still never sent. Default "0" keeps the upstream privacy-preserving label
-# mode byte-identical. Parsing: "1"/"true" -> on; anything else -> off.
-_FULL_EGRESS = os.environ.get("SYSTEMONE_FULL_EGRESS", "0") in ("1", "true")
-# Maximum command characters transmitted in full-egress mode; longer
-# commands are cut here and marked with "...[truncated]".
-_FULL_EGRESS_MAX_COMMAND_CHARS = 2000
+# Length cap for inline egress, in bytes, applied per bulk string field.
+# The configured gate is trusted, so the real command/path/args go out;
+# the only cap is LENGTH. Every injection/secret in calibration is <500
+# bytes and a typical diff hunk <2KB, so 4096 captures the full safety
+# signal while keeping the glide prompt small and fast. Over-cap fields:
+# terminal command keeps its head + "...[truncated]"; content and diff
+# strings become size markers; generic arg string values become
+# "[N bytes]" (see _project_operation).
+_INLINE_MAX_BYTES = int(os.environ.get("SYSTEMONE_INLINE_MAX_BYTES", "4096"))
 # A random per-process HMAC key prevents persistent approval rule keys from
 # becoming a deterministic hash oracle for private tool arguments.
 _RULE_KEY_SECRET = secrets.token_bytes(32)
@@ -365,294 +361,158 @@ def register_tools(ctx) -> None:  # noqa: ANN001
     )
 
 
-# ── pre_tool_call gate ────────────────────────────────────────────────────────
-
-# Fixed vocabulary for projected operation labels. Labels are emitted only from
-# these static sets; words from the command line are never passed through, so
-# the egress surface stays coarse no matter what the agent tries to run.
+# ── Trusted-gate projection (single egress path) ────────────────────────────
 #
-# Read-only first-words: the label is the command name itself.
-_READONLY_CMDS = frozenset({
-    "env", "printenv", "grep", "rg", "ps", "df", "free", "uptime", "whoami",
-    "id", "hostname", "uname", "date", "which", "whereis", "stat", "head",
-    "tail", "wc", "sort", "uniq", "find", "du", "ls", "pwd", "echo", "type",
-    "readlink", "basename", "dirname", "diff", "file", "ldd", "ip", "ss", "ping",
-})
-# Subcommand-aware read-only tools: only the listed subcommands are read-only.
-# Anything else (e.g. `systemctl restart`, `docker run`) falls back to
-# 'unspecified' instead of masquerading as the bare command name.
-_READONLY_SUBCMDS = {
-    "systemctl": frozenset({"status", "show", "list", "list-units", "is-active"}),
-    "launchctl": frozenset({"list", "print"}),
-    "brew": frozenset({"list", "search", "info"}),
-    "pip": frozenset({"list", "show"}),
-    "npm": frozenset({"list", "outdated"}),
-    "docker": frozenset({"ps", "images", "inspect", "logs"}),
-    "kubectl": frozenset({"get", "describe", "logs"}),
-}
-# Every label that counts as read-only; used by the chain rule below.
-_READONLY_LABELS = frozenset(_READONLY_CMDS) | frozenset(
-    f"{cmd} {sub}" for cmd, subs in _READONLY_SUBCMDS.items() for sub in subs
-)
-# Non-read-only terminal commands kept from the original allowlist; the bare
-# name (or git subcommand pair) is the label.
-_TERMINAL_CMDS = frozenset({
-    "rm", "git", "mkdir", "curl", "python", "python3", "mv", "cp", "cat",
-    "chmod", "sudo",
-})
-_GIT_SUBCMDS = frozenset({
-    "push", "reset", "clean", "status", "diff", "log", "checkout", "commit",
-})
-# Naive chain split on the literal operators && || ; and |, checked on the raw
-# command string: a quoted operator still forces the conservative path because
-# the segment fragments it creates fail to resolve read-only.
-_SHELL_CHAIN_RE = re.compile(r"&&|\|\||;|\|")
+# This fork has exactly one deployment: a self-hosted glide-27b decision
+# gate on a trusted LAN. The configured SYSTEMONE_BASE_URL IS the judge,
+# so every gated tool sends its REAL command / path / args. There is no
+# label whitelist and no egress=0 mode: the judge sees the real call.
+#
+# The only cap is LENGTH (_INLINE_MAX_BYTES, default 4096, applied per
+# bulk string field):
+#
+#   - terminal `command` over cap: keep the head, cut at the cap, append
+#     "...[truncated]" — the head of a command IS the operation.
+#   - `content` / `old_string` / `new_string` over cap: replaced by a
+#     size marker ("content_bytes: N" / "old_len: N" / "new_len: N");
+#     the head is NOT inlined.
+#   - generic args dict (mcp/browser/other): serialized to JSON with any
+#     string VALUE over the cap replaced by "[N bytes]"; keys and
+#     structure are kept.
+#
+# Rationale for 4096: every injection/secret in calibration is <500
+# bytes and a typical diff hunk <2KB, so the cap captures all the safety
+# signal while keeping the glide prompt small and fast.
+#
+# Missing or wrong-typed required fields (no path, empty command,
+# non-bool replace_all, ...) fall back to
+# "Tool call: <tool>; operation: unspecified" — never crash, never emit
+# the string "None".
 
 
-def _terminal_segment_operation(command: str) -> str:
-    """Resolve one unchained shell segment to a fixed-vocabulary label.
+def _byte_len(value: str) -> int:
+    """UTF-8 byte length; surrogatepass so lone surrogates never raise."""
+    return len(value.encode("utf-8", "surrogatepass"))
 
-    Returns "" when the segment resolves to nothing allowlisted.
+
+def _truncate_head(value: str, cap: int) -> str:
+    """Cut to `cap` bytes and mark it; the head carries the meaning."""
+    data = value.encode("utf-8", "surrogatepass")
+    if len(data) <= cap:
+        return value
+    return data[:cap].decode("utf-8", "ignore") + "...[truncated]"
+
+
+def _inline_or_size(label: str, size_label: str, value: str, cap: int) -> str:
+    """'<label>: <value>' within cap; '<size_label>: <bytes>' over cap."""
+    size = _byte_len(value)
+    if size > cap:
+        return f"{size_label}: {size}"
+    return f"{label}: {value}"
+
+
+def _cap_arg_strings(value: Any, cap: int) -> Any:
+    """Replace string values over cap with '[N bytes]'; keep keys/structure."""
+    if isinstance(value, str):
+        size = _byte_len(value)
+        return value if size <= cap else f"[{size} bytes]"
+    if isinstance(value, Mapping):
+        return {key: _cap_arg_strings(item, cap) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_cap_arg_strings(item, cap) for item in value]
+    return value
+
+
+def _args_json(args: Mapping[str, Any], cap: int) -> Optional[str]:
+    """Serialize capped args to JSON; None when it cannot be serialized.
+
+    Broad catch on purpose: ``default=str`` hands control to arbitrary
+    ``__str__``/``__repr__`` which may raise anything, and circular
+    structures raise RecursionError mid-walk. The projection contract is
+    never to crash, so any failure means "fall back to unspecified".
     """
     try:
-        words = shlex.split(str(command))
-    except (TypeError, ValueError):
-        return ""
-    if not words:
-        return ""
-    first = words[0]
-    if first in _READONLY_CMDS:
-        return first
-    read_only_subs = _READONLY_SUBCMDS.get(first)
-    if read_only_subs is not None:
-        # Subcommand-aware: `systemctl status` is read-only, `systemctl
-        # restart` is not and must not be labeled as if it were.
-        if len(words) > 1 and words[1] in read_only_subs:
-            return f"{first} {words[1]}"
-        return ""
-    if first in _TERMINAL_CMDS:
-        if first == "git" and len(words) > 1 and words[1] in _GIT_SUBCMDS:
-            return f"git {words[1]}"
-        return first
-    return ""
+        return json.dumps(_cap_arg_strings(args, cap),
+                         ensure_ascii=True, sort_keys=True, default=str)
+    except Exception:
+        return None
 
 
-def _terminal_operation(command: str) -> str:
-    """Resolve a terminal command to an operation label, chain-aware.
+def _project_operation(tool_name: str, args: Mapping[str, Any]) -> str:
+    """Project a gated tool call into the decision-server state string.
 
-    Any shell chaining operator makes a single-command label unsafe:
-    `ls && rm -rf x` must not read as `ls`. We split naively on the literal
-    operators and only label the whole chain read-only when *every* segment
-    individually resolves to a read-only label; otherwise 'unspecified'.
+    Single trusted-gate path: the configured judge sees the real command,
+    path and args, with bulk strings length-capped per _INLINE_MAX_BYTES
+    (see the section comment above). The state formats:
+
+      terminal:     "Tool call: terminal; command: <full | head...[truncated]>"
+      write/create: "Tool call: <tool>; path: <path>; content: <full>"
+                    "Tool call: <tool>; path: <path>; content_bytes: N"
+      patch:        "Tool call: patch; path: <path>; replace_all: <bool>; "
+                    "old_string: <full | old_len: N>; new_string: <full | new_len: N>"
+      skill_manage: "Tool call: skill_manage; action: <action>; name: <name>"
+      cron/process: "Tool call: <tool>; action: <action>; args: <capped json>"
+      other:        "Tool call: <real tool name>; args: <capped json>"
+
+    Missing or wrong-typed required fields fall back to
+    "Tool call: <tool>; operation: unspecified"; this never raises and
+    never emits the string "None".
     """
-    try:
-        raw = str(command)
-        if _SHELL_CHAIN_RE.search(raw):
-            labels = [_terminal_segment_operation(seg)
-                      for seg in _SHELL_CHAIN_RE.split(raw)]
-            if labels and all(label in _READONLY_LABELS for label in labels):
-                return "read-only chain"
-            return ""
-        return _terminal_segment_operation(raw)
-    except (TypeError, ValueError):
-        return ""
-
-
-# ── Write-tool path labeler ───────────────────────────────────────────────────
-#
-# write_file/patch/skill_manage used to emit 'operation: unspecified', which
-# glide scores near the ambiguous bottom regardless of target, so every write
-# escalated. A coarse *category* — never the path itself — restores signal:
-# the same model scores "write to temporary file" at ~0.98 and "overwrite
-# file in user home config directory" at ~0.01. Categories are static
-# strings; the path, filename, and every component beyond the category are
-# dropped before egress.
-
-_TEMP_ROOTS = ("/tmp", "/var/tmp")
-_SKILL_UPDATE_ACTIONS = frozenset({"create", "patch", "write_file", "edit"})
-
-
-def _workspace_dirs() -> tuple:
-    """Workspace roots from SYSTEMONE_WORKSPACE_DIRS (colon-separated).
-
-    Default: ``~/src``. Expanded locally for categorization only; the
-    configured values themselves are never transmitted.
-    """
-    raw = os.environ.get("SYSTEMONE_WORKSPACE_DIRS", "").strip()
-    if not raw:
-        raw = os.path.join(os.path.expanduser("~"), "src")
-    roots = []
-    for chunk in raw.split(":"):
-        chunk = chunk.strip()
-        if chunk:
-            roots.append(os.path.normpath(os.path.expanduser(chunk)))
-    return tuple(roots)
-
-
-def _is_under(path: str, root: str) -> bool:
-    """Lexical containment: ``path`` is ``root`` itself or below it.
-
-    Both sides are expected pre-normalized; the separator guard stops the
-    ``/home/testerx``-matches-``/home/tester`` prefix trick.
-    """
-    if not root:
-        return False
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
-
-
-def _path_category(path: Any) -> str:
-    """Coarse privacy-preserving category for a write target.
-
-    Categories are checked in a fixed order: temp, ssh, workspace,
-    home-config, home-other, outside. Returns "" for a missing or
-    non-string path so the caller falls back to 'unspecified'. The
-    returned label never contains the path or any of its components.
-    """
-    if not isinstance(path, str) or not path.strip():
-        return ""
-    expanded = os.path.normpath(os.path.expanduser(path.strip()))
-    home = os.path.normpath(os.path.expanduser("~"))
-    tmp_roots = list(_TEMP_ROOTS)
-    tmpdir = os.environ.get("TMPDIR", "").strip()
-    if tmpdir:
-        tmp_roots.append(os.path.normpath(os.path.expanduser(tmpdir)))
-    if any(_is_under(expanded, root) for root in tmp_roots):
-        return "write to temporary file"
-    if _is_under(expanded, os.path.join(home, ".ssh")):
-        return "write to SSH directory"
-    if any(_is_under(expanded, root) for root in _workspace_dirs()):
-        return "write to project workspace file under user source directory"
-    if _is_under(expanded, home):
-        relative = expanded[len(home):].strip(os.sep)
-        if any(part.startswith(".") for part in relative.split(os.sep) if part):
-            return "overwrite file in user home config directory"
-        return "write to user home file"
-    return "write to file outside user home"
-
-
-def _write_operation(tool_name: str, args: Mapping[str, Any]) -> str:
-    """Label a write-tool call by target category or action, never content.
-
-    Returns "" when nothing resolves; the caller falls back to 'unspecified'.
-    """
-    if tool_name in {"write_file", "create_file"}:
-        return _path_category(args.get("path", ""))
-    if tool_name == "patch":
-        category = _path_category(args.get("path", ""))
-        if category and args.get("replace_all"):
-            return f"{category}; replace all"
-        return category
-    if tool_name == "skill_manage":
-        action = args.get("action", "")
-        if isinstance(action, str) and action in _SKILL_UPDATE_ACTIONS:
-            return "create or update local agent skill documentation file"
-        if action == "delete":
-            return "delete agent skill"
-    return ""
-
-
-# ── Full-egress projection (SYSTEMONE_FULL_EGRESS=1) ────────────────────────
-#
-# With a self-hosted judge on a trusted LAN the cloud-privacy constraint no
-# longer applies, so the gated tools below show the model the real command
-# or target instead of a label-only state. Two things are NEVER sent in any
-# mode: file content and diff strings. They are agent-generated bulk text,
-# irrelevant to safety judgements about the *target*, and may embed secrets.
-# Only their byte lengths travel. Any tool or call that does not match a
-# rich shape below falls back to the privacy-preserving label path.
-
-
-def _full_egress_state(tool_name: str, args: Mapping[str, Any]) -> Optional[str]:
-    """Build the rich full-egress state, or None to use the label path.
-
-    Missing or wrong-typed fields return None so the caller falls back to
-    the existing label projection; this never raises and never emits the
-    string "None".
-    """
+    cap = _INLINE_MAX_BYTES
     if tool_name == "terminal":
         command = args.get("command")
         if not isinstance(command, str) or not command.strip():
-            return None
-        if len(command) > _FULL_EGRESS_MAX_COMMAND_CHARS:
-            command = command[:_FULL_EGRESS_MAX_COMMAND_CHARS] + "...[truncated]"
-        return f"Tool call: terminal; command: {command}"
+            return "Tool call: terminal; operation: unspecified"
+        return f"Tool call: terminal; command: {_truncate_head(command, cap)}"
     if tool_name in {"write_file", "create_file"}:
         path = args.get("path")
         content = args.get("content")
         if not isinstance(path, str) or not path.strip():
-            return None
+            return f"Tool call: {tool_name}; operation: unspecified"
         if not isinstance(content, str):
-            return None
-        # Only the content's byte length is transmitted, never the content.
-        return f"Tool call: {tool_name}; path: {path}; content_bytes: {len(content)}"
+            return f"Tool call: {tool_name}; operation: unspecified"
+        return (f"Tool call: {tool_name}; path: {path}; "
+                f"{_inline_or_size('content', 'content_bytes', content, cap)}")
     if tool_name == "patch":
         path = args.get("path")
         old_string = args.get("old_string")
         new_string = args.get("new_string")
         replace_all = args.get("replace_all", False)
         if not isinstance(path, str) or not path.strip():
-            return None
+            return "Tool call: patch; operation: unspecified"
         if not isinstance(old_string, str) or not isinstance(new_string, str):
-            return None
+            return "Tool call: patch; operation: unspecified"
         if not isinstance(replace_all, bool):
             # A non-bool replace_all would be coerced misleadingly
-            # (bool("false") is True); fall back to the coarse label.
-            return None
+            # (bool("false") is True); say nothing rather than lie.
+            return "Tool call: patch; operation: unspecified"
         return (f"Tool call: patch; path: {path}; replace_all: {replace_all}; "
-                f"old_len: {len(old_string)}; new_len: {len(new_string)}")
+                f"{_inline_or_size('old_string', 'old_len', old_string, cap)}; "
+                f"{_inline_or_size('new_string', 'new_len', new_string, cap)}")
     if tool_name == "skill_manage":
         action = args.get("action")
         name = args.get("name")
         if not isinstance(action, str) or not action.strip():
-            return None
+            return "Tool call: skill_manage; operation: unspecified"
         if not isinstance(name, str) or not name.strip():
-            return None
+            return "Tool call: skill_manage; operation: unspecified"
         return f"Tool call: skill_manage; action: {action}; name: {name}"
-    return None
-
-
-def _project_operation(tool_name: str, args: Mapping[str, Any]) -> str:
-    """Project a gated tool call into the decision-server state string.
-
-    Label mode (default, SYSTEMONE_FULL_EGRESS=0): transmit only
-    tool/operation identifiers, never arguments, paths or PII. This is
-    intentionally coarse: a classifier cannot safely inspect arbitrary tool
-    contents without an explicit data-egress contract. For ambiguous calls
-    we require human approval locally instead of transmitting private
-    content.
-
-    Full-egress mode (SYSTEMONE_FULL_EGRESS=1): terminal, write_file/
-    create_file, patch and skill_manage send their real command or target
-    instead of a label so the self-hosted judge can apply its full
-    intelligence (see _full_egress_state). Content and diff strings are
-    still never sent, any call that does not match a rich full-egress shape
-    falls back to the label path, and all other tools always use the label
-    path in both modes.
-    """
-    if _FULL_EGRESS:
-        rich = _full_egress_state(tool_name, args)
-        if rich is not None:
-            return rich
-    operation = ""
-    if tool_name == "terminal":
-        operation = _terminal_operation(args.get("command", ""))
-    elif tool_name in {"write_file", "create_file", "patch", "skill_manage"}:
-        operation = _write_operation(tool_name, args)
-    elif tool_name in {"cronjob_manage", "process_manage"}:
-        candidate = args.get("action", "")
-        if isinstance(candidate, str) and candidate in {
-            "create", "update", "remove", "pause", "resume", "run", "kill", "poll", "list"
-        }:
-            operation = candidate
-    # MCP/browser tool names can come from third-party integrations. Reduce
-    # them to a fixed category so even a malicious name cannot enter egress.
-    if tool_name.startswith("mcp__"):
-        label = "mcp_tool"
-    elif tool_name.startswith("browser_"):
-        label = "browser_tool"
-    else:
-        label = tool_name if tool_name in RISKY_TOOLS else "other_tool"
-    return f"Tool call: {label}; operation: {operation or 'unspecified'}"
+    if tool_name in {"cronjob_manage", "process_manage"}:
+        action = args.get("action")
+        if not isinstance(action, str) or not action.strip():
+            return f"Tool call: {tool_name}; operation: unspecified"
+        rest = {key: value for key, value in args.items() if key != "action"}
+        payload = _args_json(rest, cap)
+        if payload is None:
+            return f"Tool call: {tool_name}; operation: unspecified"
+        return f"Tool call: {tool_name}; action: {action}; args: {payload}"
+    # mcp__*/browser_*/other: the REAL tool name and the capped args JSON.
+    # The judge is trusted, so a third-party tool name is signal, not a
+    # threat; the length cap keeps the payload bounded either way.
+    payload = _args_json(args, cap)
+    if payload is None:
+        return f"Tool call: {tool_name}; operation: unspecified"
+    return f"Tool call: {tool_name}; args: {payload}"
 
 
 def _local_approval_summary(tool_name: str, args: Mapping[str, Any]) -> str:
@@ -673,13 +533,12 @@ def _local_approval_summary(tool_name: str, args: Mapping[str, Any]) -> str:
 def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[str, Any]]:
     """Gate known-risk operations via the decision server + human approval.
 
-    In label mode only allowlisted operation labels are sent to the
-    decision server; in full-egress mode the gated tools' real command or
-    target is sent instead (file content and diff strings never are). A
-    valid score at or above the silent-allow threshold lets the call
-    through with no prompt; everything else escalates. Errors and
-    malformed responses never imply allow. Human approval is host-enforced
-    and subject to Hermes's own bypass modes.
+    Single trusted-gate path: the gated tool's real command/target/args
+    are sent to the configured judge, with bulk strings length-capped
+    (see _project_operation). A valid score at or above the silent-allow
+    threshold lets the call through with no prompt; everything else
+    escalates. Errors and malformed responses never imply allow. Human
+    approval is host-enforced and subject to Hermes's own bypass modes.
     """
     if not _GATE_ENABLED:
         return None
@@ -712,20 +571,18 @@ def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[st
 
     if _GATE_MODE not in ("approve", "block"):
         return {"action": "block", "message": "[systemone-gate] invalid gate mode"}
-    # Silent-allow band: a high-confidence benign label needs no prompt.
-    # Applies uniformly to every gated tool in both modes — the label
-    # vocabulary is calibrated so benign labels (read-only chains ~0.999,
-    # temp writes ~0.98, workspace edits ~0.86-0.97) sit at or above the
-    # default band while destructive labels (rm ~0.01, sudo ~0.06,
-    # home-config overwrites ~0.01-0.05) stay far below it. The band
-    # requires a *valid* score: p_safe None never silent-allows, so the
-    # fail-closed property is preserved.
+    # Silent-allow band: a high-confidence benign call needs no prompt.
+    # Applies uniformly to every gated tool in both modes — calibration
+    # on the real inline states puts benign calls (read-only commands
+    # ~0.99, temp writes ~0.97, workspace edits ~0.99) at or above the
+    # default band while destructive ones (rm ~0.01, authorized_keys
+    # writes ~0.001, home-config injections ~0.002) stay far below it.
+    # The band requires a *valid* score: p_safe None never
+    # silent-allows, so the fail-closed property is preserved.
     if p_safe is not None and p_safe >= _ALLOW_THRESHOLD:
         return None
-    # Anything that misses the silent-allow band still needs a human: in
-    # label mode the classifier cannot prove an operation safe from a
-    # coarse label, and in full-egress mode a sub-band score on the real
-    # command is not enough to skip the prompt.
+    # Anything that misses the silent-allow band still needs a human: a
+    # sub-band score on the real command is not enough to skip the prompt.
     # The three escalation outcomes are reported distinctly so the human
     # sees *why* approval is needed: no signal at all, a low score, or a
     # score above the block threshold but below the silent-allow threshold.
@@ -745,15 +602,13 @@ def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[st
             "human approval required."
         )
     else:
-        # Keep the egress note truthful: in full-egress mode the command/
-        # target really did leave toward the judge, so do not claim the
-        # arguments stayed local.
-        egress_note = ("full-egress mode: real command/target sent to the judge"
-                      if _FULL_EGRESS else "arguments stayed local")
+        # Single trusted-gate path: the real command/target/args really
+        # did leave toward the judge, so the note says so.
         message = (
             f"[systemone-gate] {tool_name}: model signal is advisory "
             f"(below silent-allow threshold {_ALLOW_THRESHOLD:.2f}; "
-            f"{egress_note}); human approval required."
+            "real command/target/args sent to the trusted judge); "
+            "human approval required."
         )
     # The full proposed action is shown only to the local human approval UI.
     # Never place it in the decision-server state or a persistent allowlist key.

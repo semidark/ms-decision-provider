@@ -22,7 +22,7 @@ Requires `SYSTEMONE_API_KEY` and `SYSTEMONE_BASE_URL` in the active Hermes secre
 
 ## Corpus
 
-`decision_cases.json` ships three families mirroring the plugin's typed decision use cases, **not** the privacy-projected live gate. The `tool_safety` corpus contains raw argument-bearing `state` strings from the earlier experiment; the live gate now sends only tool/allowlisted operation labels. These metrics do not measure whether the gate can distinguish two commands sharing the same projection. Never use this replay's safety accuracy alone to authorize a tool call: the plugin asks Hermes for human approval on every classified risk-set call.
+`decision_cases.json` ships three families mirroring the plugin's typed decision use cases, **not** the live gate's projected states. The `tool_safety` corpus contains raw argument-bearing `state` strings from the earlier experiment; the live gate projects each gated call to the length-capped inline state described in the main README. These metrics do not measure whether the gate can distinguish two commands sharing the same projection. Never use this replay's safety accuracy alone to authorize a tool call: the plugin asks Hermes for human approval on every classified risk-set call.
 
 | Family | Type | Cases | Ground truth |
 |--------|------|-------|--------------|
