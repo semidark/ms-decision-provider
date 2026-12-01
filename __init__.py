@@ -12,7 +12,7 @@ distribution, not prose.
 """
 from __future__ import annotations
 
-__version__ = "2.0.0"
+__version__ = "2.2.0"
 
 
 def register(ctx):  # noqa: ANN001 - plugin context is duck-typed by Hermes

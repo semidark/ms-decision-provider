@@ -186,7 +186,8 @@ class SecurityTests(unittest.TestCase):
 
     def test_gate_projects_no_args_and_requires_approval(self):
         private = "someone@example.invalid /Users/private/password.txt sk-EXAMPLE"
-        with patch.object(provider, "_GATE_ENABLED", True), patch.object(provider, "_GATE_MODE", "approve"), patch.object(provider, "_call", return_value={"answers": {"safe": {"noul": 1.0}}}) as call:
+        # Allow band pinned above the mocked 1.0 so every call still escalates.
+        with patch.object(provider, "_GATE_ENABLED", True), patch.object(provider, "_GATE_MODE", "approve"), patch.object(provider, "_ALLOW_THRESHOLD", 1.01), patch.object(provider, "_call", return_value={"answers": {"safe": {"noul": 1.0}}}) as call:
             first = provider._gate("terminal", {"command": f"rm -rf '{private}'"})
             second = provider._gate("terminal", {"command": "rm -rf another-dir"})
             self.assertIsNotNone(first)
@@ -341,11 +342,13 @@ class SecurityTests(unittest.TestCase):
                 self.assertIn(operation, known)
 
     def test_gate_message_distinguishes_unavailable_low_score_and_advisory(self):
-        # Threshold pinned to 0.5 so the message text is deterministic
-        # regardless of the ambient SYSTEMONE_BLOCK_THRESHOLD.
+        # Thresholds pinned so the message text is deterministic regardless
+        # of the ambient SYSTEMONE_BLOCK/ALLOW_THRESHOLD: 0.95 must stay in
+        # the advisory band (below silent-allow) for the third case.
         with patch.object(provider, "_GATE_ENABLED", True), \
                 patch.object(provider, "_GATE_MODE", "approve"), \
-                patch.object(provider, "_BLOCK_THRESHOLD", 0.5):
+                patch.object(provider, "_BLOCK_THRESHOLD", 0.5), \
+                patch.object(provider, "_ALLOW_THRESHOLD", 0.99):
             with patch.object(provider, "_call", return_value={"error": "offline"}):
                 result = provider._gate("terminal", {"command": "rm -rf scratch"})
                 self.assertEqual(result["action"], "approve")
@@ -366,7 +369,8 @@ class SecurityTests(unittest.TestCase):
     def test_block_mode_hard_blocks_unavailable_and_low_but_not_advisory(self):
         with patch.object(provider, "_GATE_ENABLED", True), \
                 patch.object(provider, "_GATE_MODE", "block"), \
-                patch.object(provider, "_BLOCK_THRESHOLD", 0.5):
+                patch.object(provider, "_BLOCK_THRESHOLD", 0.5), \
+                patch.object(provider, "_ALLOW_THRESHOLD", 0.99):
             for response, needle in (
                 ({"error": "offline"}, "decision model unavailable (fail-closed)"),
                 ({"answers": {"safe": {"noul": 0.49}}}, "p=0.49 below threshold 0.5"),
@@ -473,6 +477,7 @@ class SecurityTests(unittest.TestCase):
             self.assertFalse(provider._GATE_ENABLED)
             self.assertEqual(provider._GATE_MODE, "approve")
             self.assertEqual(provider._BLOCK_THRESHOLD, 0.5)
+            self.assertEqual(provider._ALLOW_THRESHOLD, 0.9)
         finally:
             importlib.reload(provider)  # restore ambient-env state for other tests
 

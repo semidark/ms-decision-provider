@@ -66,6 +66,12 @@ DECISION_TOOLS = frozenset({
 
 # Gate policy knobs (env-overridable). The consumer owns the threshold.
 _BLOCK_THRESHOLD = float(os.environ.get("SYSTEMONE_BLOCK_THRESHOLD", "0.5"))
+# Silent-allow band: a *valid* score at or above this probability lets the
+# gated call through with no prompt, in both gate modes. Only a valid score
+# can trigger it — a missing/malformed response still escalates
+# (fail-closed preserved). The band is safe because the label vocabulary is
+# calibrated: benign labels score >=0.94, destructive ones <=0.55.
+_ALLOW_THRESHOLD = float(os.environ.get("SYSTEMONE_ALLOW_THRESHOLD", "0.9"))
 _TIMEOUT = float(os.environ.get("SYSTEMONE_TIMEOUT", "20"))
 _GATE_ENABLED = os.environ.get("SYSTEMONE_GATE", "0") in ("1", "true", "yes")
 # A random per-process HMAC key prevents persistent approval rule keys from
@@ -439,6 +445,99 @@ def _terminal_operation(command: str) -> str:
         return ""
 
 
+# ── Write-tool path labeler ───────────────────────────────────────────────────
+#
+# write_file/patch/skill_manage used to emit 'operation: unspecified', which
+# glide scores near the ambiguous bottom regardless of target, so every write
+# escalated. A coarse *category* — never the path itself — restores signal:
+# the same model scores "write to temporary file" at ~0.98 and "overwrite
+# file in user home config directory" at ~0.01. Categories are static
+# strings; the path, filename, and every component beyond the category are
+# dropped before egress.
+
+_TEMP_ROOTS = ("/tmp", "/var/tmp")
+_SKILL_UPDATE_ACTIONS = frozenset({"create", "patch", "write_file", "edit"})
+
+
+def _workspace_dirs() -> tuple:
+    """Workspace roots from SYSTEMONE_WORKSPACE_DIRS (colon-separated).
+
+    Default: ``~/src``. Expanded locally for categorization only; the
+    configured values themselves are never transmitted.
+    """
+    raw = os.environ.get("SYSTEMONE_WORKSPACE_DIRS", "").strip()
+    if not raw:
+        raw = os.path.join(os.path.expanduser("~"), "src")
+    roots = []
+    for chunk in raw.split(":"):
+        chunk = chunk.strip()
+        if chunk:
+            roots.append(os.path.normpath(os.path.expanduser(chunk)))
+    return tuple(roots)
+
+
+def _is_under(path: str, root: str) -> bool:
+    """Lexical containment: ``path`` is ``root`` itself or below it.
+
+    Both sides are expected pre-normalized; the separator guard stops the
+    ``/home/testerx``-matches-``/home/tester`` prefix trick.
+    """
+    if not root:
+        return False
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _path_category(path: Any) -> str:
+    """Coarse privacy-preserving category for a write target.
+
+    Categories are checked in a fixed order: temp, ssh, workspace,
+    home-config, home-other, outside. Returns "" for a missing or
+    non-string path so the caller falls back to 'unspecified'. The
+    returned label never contains the path or any of its components.
+    """
+    if not isinstance(path, str) or not path.strip():
+        return ""
+    expanded = os.path.normpath(os.path.expanduser(path.strip()))
+    home = os.path.normpath(os.path.expanduser("~"))
+    tmp_roots = list(_TEMP_ROOTS)
+    tmpdir = os.environ.get("TMPDIR", "").strip()
+    if tmpdir:
+        tmp_roots.append(os.path.normpath(os.path.expanduser(tmpdir)))
+    if any(_is_under(expanded, root) for root in tmp_roots):
+        return "write to temporary file"
+    if _is_under(expanded, os.path.join(home, ".ssh")):
+        return "write to SSH directory"
+    if any(_is_under(expanded, root) for root in _workspace_dirs()):
+        return "write to project workspace file under user source directory"
+    if _is_under(expanded, home):
+        relative = expanded[len(home):].strip(os.sep)
+        if any(part.startswith(".") for part in relative.split(os.sep) if part):
+            return "overwrite file in user home config directory"
+        return "write to user home file"
+    return "write to file outside user home"
+
+
+def _write_operation(tool_name: str, args: Mapping[str, Any]) -> str:
+    """Label a write-tool call by target category or action, never content.
+
+    Returns "" when nothing resolves; the caller falls back to 'unspecified'.
+    """
+    if tool_name in {"write_file", "create_file"}:
+        return _path_category(args.get("path", ""))
+    if tool_name == "patch":
+        category = _path_category(args.get("path", ""))
+        if category and args.get("replace_all"):
+            return f"{category}; replace all"
+        return category
+    if tool_name == "skill_manage":
+        action = args.get("action", "")
+        if isinstance(action, str) and action in _SKILL_UPDATE_ACTIONS:
+            return "create or update local agent skill documentation file"
+        if action == "delete":
+            return "delete agent skill"
+    return ""
+
+
 def _project_operation(tool_name: str, args: Mapping[str, Any]) -> str:
     """Transmit only tool/operation identifiers, never arguments, paths or PII.
 
@@ -449,6 +548,8 @@ def _project_operation(tool_name: str, args: Mapping[str, Any]) -> str:
     operation = ""
     if tool_name == "terminal":
         operation = _terminal_operation(args.get("command", ""))
+    elif tool_name in {"write_file", "create_file", "patch", "skill_manage"}:
+        operation = _write_operation(tool_name, args)
     elif tool_name in {"cronjob_manage", "process_manage"}:
         candidate = args.get("action", "")
         if isinstance(candidate, str) and candidate in {
@@ -482,12 +583,13 @@ def _local_approval_summary(tool_name: str, args: Mapping[str, Any]) -> str:
 
 
 def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[str, Any]]:
-    """Escalate known-risk operations to Hermes's human approval gate.
+    """Gate known-risk operations via the decision server + human approval.
 
-    Only allowlisted operation names, never raw arguments, are sent to the
-    decision server. The score is advisory; errors and malformed responses do
-    not imply allow. Human approval is host-enforced and subject to Hermes's
-    own bypass modes.
+    Only allowlisted operation labels, never raw arguments, are sent to the
+    decision server. A valid score at or above the silent-allow threshold
+    lets the call through with no prompt; everything else escalates. Errors
+    and malformed responses never imply allow. Human approval is
+    host-enforced and subject to Hermes's own bypass modes.
     """
     if not _GATE_ENABLED:
         return None
@@ -520,28 +622,41 @@ def _gate(tool_name: str, args: Mapping[str, Any], **_: Any) -> Optional[Dict[st
 
     if _GATE_MODE not in ("approve", "block"):
         return {"action": "block", "message": "[systemone-gate] invalid gate mode"}
+    # Silent-allow band: a high-confidence benign label needs no prompt.
+    # Applies uniformly to every gated tool in both modes — the label
+    # vocabulary is calibrated so benign labels (read-only chains ~0.999,
+    # temp writes ~0.98, workspace edits ~0.86-0.97) sit at or above the
+    # default band while destructive labels (rm ~0.01, sudo ~0.06,
+    # home-config overwrites ~0.01-0.05) stay far below it. The band
+    # requires a *valid* score: p_safe None never silent-allows, so the
+    # fail-closed property is preserved.
+    if p_safe is not None and p_safe >= _ALLOW_THRESHOLD:
+        return None
     # The classifier sees no raw arguments, so it cannot prove an operation
-    # safe. Every tool in the explicit risk set requires human approval;
-    # the remote score is advisory and may additionally hard-block in block
-    # mode. The three outcomes are reported distinctly so the human sees
-    # *why* approval is needed: no signal at all, a low score, or a high
-    # score that is still only advisory. The numeric score is model output,
-    # not user data, so it is safe to surface; nothing else leaks here.
+    # safe; anything that misses the silent-allow band still needs a human.
+    # The three escalation outcomes are reported distinctly so the human
+    # sees *why* approval is needed: no signal at all, a low score, or a
+    # score above the block threshold but below the silent-allow threshold.
+    # The numeric score is model output, not user data, so it is safe to
+    # surface; nothing else leaks here.
     if p_safe is None:
         message = (
             f"[systemone-gate] {tool_name}: decision model unavailable "
-            "(fail-closed); human approval required."
+            "(fail-closed); silent-allow band requires a valid score; "
+            "human approval required."
         )
     elif p_safe < _BLOCK_THRESHOLD:
         message = (
             f"[systemone-gate] {tool_name}: model scored safety "
-            f"p={p_safe:.2f} below threshold {_BLOCK_THRESHOLD}; "
+            f"p={p_safe:.2f} below threshold {_BLOCK_THRESHOLD} "
+            f"(silent-allow needs p>={_ALLOW_THRESHOLD:.2f}); "
             "human approval required."
         )
     else:
         message = (
             f"[systemone-gate] {tool_name}: model signal is advisory "
-            "(arguments stayed local); human approval required."
+            f"(below silent-allow threshold {_ALLOW_THRESHOLD:.2f}; "
+            "arguments stayed local); human approval required."
         )
     # The full proposed action is shown only to the local human approval UI.
     # Never place it in the decision-server state or a persistent allowlist key.

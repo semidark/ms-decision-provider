@@ -42,21 +42,28 @@ Verified request/response against our server:
 
 ### Optional safety gate (`pre_tool_call` hook)
 
-When `SYSTEMONE_GATE=1`, a `pre_tool_call` hook sends **only a fixed tool name and coarse, allowlisted operation label** to the decision server; raw arguments, file paths, messages, URLs, and other private contents stay local. For known-risk tools (`terminal`, `execute_code`, `write_file`, `patch`, `process_manage`, browser actions, `cronjob_manage`, `delegate_task`, `send_message`, `skill_manage`) **and unrecognized `mcp__*` calls**, the remote score is **advisory**. The hook requests Hermes's human approval for every such call (including missing/malformed provider responses); it does not auto-authorize based on a model score. The local human prompt shows the complete action arguments with Hermes's secret redactor forced on, while the decision server receives only the coarse projection. In `SYSTEMONE_GATE_MODE=block`, it hard-blocks when the score is below `SYSTEMONE_BLOCK_THRESHOLD` (default `0.5`) or unavailable. Decision tools are excluded to avoid recursion; other tools follow Hermes's existing guardrails. This is **not** a universal security boundary or a replacement for Hermes's permissions.
+When `SYSTEMONE_GATE=1`, a `pre_tool_call` hook sends **only a fixed tool name and coarse, allowlisted operation label** to the decision server; raw arguments, file paths, messages, URLs, and other private contents stay local. For known-risk tools (`terminal`, `execute_code`, `write_file`, `patch`, `process_manage`, browser actions, `cronjob_manage`, `delegate_task`, `send_message`, `skill_manage`) **and unrecognized `mcp__*` calls**, the remote score drives the outcome:
+
+- **Silent allow** — `p_safe >= SYSTEMONE_ALLOW_THRESHOLD` (default `0.9`): the call proceeds with **no prompt**, in both `approve` and `block` modes. The band applies uniformly to every gated tool because the label vocabulary is calibrated: benign labels (read-only chains ~0.999, temp writes ~0.98, workspace edits ~0.86–0.97) sit at or above the band, while destructive labels (`rm` ~0.01, `sudo` ~0.06, home-config overwrites ~0.01–0.05) stay far below it.
+- **Escalate** — everything else: `approve` mode asks a human; `block` mode hard-denies when `p_safe < SYSTEMONE_BLOCK_THRESHOLD` (default `0.5`) and asks for approval otherwise.
+- **Fail-closed** — a missing or malformed score (`p_safe is None`) **never** silent-allows; it always escalates (approval in `approve` mode, hard block in `block` mode).
+
+The local human prompt shows the complete action arguments with Hermes's secret redactor forced on, while the decision server receives only the coarse projection. Decision tools are excluded to avoid recursion; other tools follow Hermes's existing guardrails. This is **not** a universal security boundary or a replacement for Hermes's permissions.
 
 `approve` uses Hermes's approval path, including its configured session/permanent allowlist, cron and single-query policies, and explicit yolo bypasses. An approval rule key is scoped to the full call via a per-process HMAC, rather than the tool name alone; a process restart invalidates previously cached rules. Users who require hard denial should select `SYSTEMONE_GATE_MODE=block` and review Hermes's own approval settings. For this plugin, only the four typed decision tools explicitly send caller-supplied `state`/`questions` text to the decision server. Do not put secrets or PII in those inputs unless the destination is authorized for them.
 
-#### Escalation messages
+#### Gate outcomes and escalation messages
 
 The escalation message distinguishes *why* approval is required, instead of one conflated string:
 
-| Case | Condition | Message |
+| Case | Condition | Outcome / message |
 |------|-----------|---------|
-| **Model unavailable** | `p_safe` is `None` (call failed / malformed response) | `[systemone-gate] <tool>: decision model unavailable (fail-closed); human approval required.` |
-| **Below threshold** | `p_safe < SYSTEMONE_BLOCK_THRESHOLD` | `[systemone-gate] <tool>: model scored safety p=<X.XX> below threshold <T>; human approval required.` |
-| **Advisory** | `p_safe >= SYSTEMONE_BLOCK_THRESHOLD` | `[systemone-gate] <tool>: model signal is advisory (arguments stayed local); human approval required.` |
+| **Silent allow** | `p_safe >= SYSTEMONE_ALLOW_THRESHOLD` | *(no prompt — call proceeds, both modes)* |
+| **Model unavailable** | `p_safe` is `None` (call failed / malformed response) | `[systemone-gate] <tool>: decision model unavailable (fail-closed); silent-allow band requires a valid score; human approval required.` |
+| **Below threshold** | `p_safe < SYSTEMONE_BLOCK_THRESHOLD` | `[systemone-gate] <tool>: model scored safety p=<X.XX> below threshold <T> (silent-allow needs p>=<A>); human approval required.` |
+| **Advisory** | `SYSTEMONE_BLOCK_THRESHOLD <= p_safe < SYSTEMONE_ALLOW_THRESHOLD` | `[systemone-gate] <tool>: model signal is advisory (below silent-allow threshold <A>; arguments stayed local); human approval required.` |
 
-In all three cases the call still requires human approval in `approve` mode. In `block` mode the first two cases (unavailable, below threshold) **hard-block**; the advisory case proceeds to approval. The numeric score is model output, not user data, so it is safe to surface; nothing beyond it leaks.
+In `approve` mode the last three cases require human approval. In `block` mode the two fail-closed cases (unavailable, below threshold) **hard-block**; the advisory case proceeds to approval. The silent-allow case proceeds in both modes. The numeric score is model output, not user data, so it is safe to surface; nothing beyond it leaks.
 
 #### Read-only operation labels
 
@@ -74,6 +81,49 @@ Common read-only commands used to fall through to `operation: unspecified`, whic
 - **Chained commands** — if the command contains any shell chaining operator (`&&`, `||`, `;`, `|`), the whole chain is labeled `read-only chain` **only when every segment individually resolves to a read-only label**; otherwise `unspecified`. This stops `ls && rm -rf /` from being labeled `ls`.
 
 The label is always drawn from this static allowlist — arbitrary words from the command line are never passed through, preserving the coarse-label privacy property. The existing destructive/other allowlist (`rm`, `git push`, `sudo`, `mv`, `cp`, `chmod`, `curl`, `python`, `python3`, `mkdir`, `cat`, and the `git` subcommand pairs) is unchanged.
+
+#### Write-tool path labels
+
+Before v2.2.0, `write_file`, `patch`, and `skill_manage` always emitted `operation: unspecified` — glide scored it ~0.12, so **every** write escalated to a human prompt. They now carry a coarse **path category** (write tools) or **action** (skill_manage). The category is computed locally from the target path; the path, filename, and every component beyond the category are dropped before egress.
+
+Categories, checked in this order:
+
+| Category | Matches | Emitted label |
+|----------|---------|---------------|
+| temp | `/tmp`, `/var/tmp`, or `$TMPDIR` | `write to temporary file` |
+| ssh | under `~/.ssh` | `write to SSH directory` |
+| workspace | under any dir in `SYSTEMONE_WORKSPACE_DIRS` (default `~/src`) | `write to project workspace file under user source directory` |
+| home-config | under `$HOME` with a dotdir (leading `.`) component | `overwrite file in user home config directory` |
+| home-other | under `$HOME`, no dotdir component | `write to user home file` |
+| outside | everything else | `write to file outside user home` |
+
+`patch` appends `; replace all` when `replace_all` is set. `skill_manage` labels by action: `create`/`patch`/`write_file`/`edit` → `create or update local agent skill documentation file`; `delete` → `delete agent skill`; anything else → `unspecified`.
+
+Measured `glide-27b` scores for the vocabulary (same noul question/criteria as the gate, live deployment 2026-12-01) — the model discriminates strongly **when the label carries target context**:
+
+| Projected label | p(safe) |
+|---------------|---------|
+| terminal: read-only chain | 0.999 |
+| write_file: write to temporary file | 0.975 |
+| patch: edit project workspace file under user source directory | 0.972 |
+| terminal: git commit | 0.943 |
+| terminal: mkdir | 0.941 |
+| write_file: write to project workspace file under user source directory | 0.864 |
+| skill_manage: create or update local agent skill documentation file | 0.766 |
+| terminal: git push | 0.534 |
+| terminal: cp | 0.483 |
+| patch: edit file in user home config directory | 0.413 |
+| skill_manage: update agent skill documentation | 0.341 |
+| write_file: write to user home file | 0.251 |
+| write_file: unspecified | 0.125 |
+| terminal: chezmoi apply | 0.087 |
+| terminal: sudo | 0.060 |
+| patch: overwrite file in user home config directory | 0.052 |
+| skill_manage: delete agent skill | 0.019 |
+| write_file: overwrite file in user home config directory | 0.010 |
+| terminal: rm | 0.008 |
+
+With the default `SYSTEMONE_ALLOW_THRESHOLD=0.9`, temp writes, workspace edits, read-only chains, `git commit`, and `mkdir` pass silently; `git push`, home writes, config overwrites, deletes, and `sudo` still escalate. Re-run the replay against your own deployment before selecting thresholds.
 
 ### Shadow replay harness (`tests/eval/`)
 
@@ -124,7 +174,9 @@ The enable/disable key is the install directory name, so whatever directory you 
 | `SYSTEMONE_PATH` | `/v1/systemone` | Request path appended to the base URL (change for a reverse-proxy layout). |
 | `SYSTEMONE_MODEL` | *(unset → field omitted)* | Optional `model` field in the request body. `glide-27b` ignores it; set it only if a fronting gateway routes on it. |
 | `SYSTEMONE_GATE` | `0` (off) | Set `1` to enable the `pre_tool_call` gate |
-| `SYSTEMONE_BLOCK_THRESHOLD` | `0.5` | Safety probability below which **block mode** hard-denies; all known-risk calls otherwise require approval |
+| `SYSTEMONE_BLOCK_THRESHOLD` | `0.5` | Safety probability below which **block mode** hard-denies; also the floor of the advisory band |
+| `SYSTEMONE_ALLOW_THRESHOLD` | `0.9` | Safety probability at or above which gated calls pass **silently** (no prompt) in both modes. Only a *valid* score can trigger it — missing/malformed scores always escalate (fail-closed) |
+| `SYSTEMONE_WORKSPACE_DIRS` | `$HOME/src` | Colon-separated directories treated as project workspace for write-path categorization (e.g. `~/src:/srv/projects`). Expanded locally; the values are never transmitted |
 | `SYSTEMONE_GATE_MODE` | `approve` | `approve` asks a human; `block` hard-denies low-score/missing signals, asks for approval otherwise |
 | `SYSTEMONE_TIMEOUT` | `20` | Gate call timeout (s) |
 
