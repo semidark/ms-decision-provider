@@ -364,6 +364,9 @@ _READONLY_CMDS = frozenset({
     "id", "hostname", "uname", "date", "which", "whereis", "stat", "head",
     "tail", "wc", "sort", "uniq", "find", "du", "ls", "pwd", "echo", "type",
     "readlink", "basename", "dirname", "diff", "file", "ldd", "ip", "ss", "ping",
+    # Pure navigation builtin: changes only the shell's cwd, no data mutation
+    # (glide scores the bare label ~0.998).
+    "cd",
 })
 # Subcommand-aware read-only tools: only the listed subcommands are read-only.
 # Anything else (e.g. `systemctl restart`, `docker run`) falls back to
@@ -389,6 +392,7 @@ _TERMINAL_CMDS = frozenset({
 })
 _GIT_SUBCMDS = frozenset({
     "push", "reset", "clean", "status", "diff", "log", "checkout", "commit",
+    "add",
 })
 # Naive chain split on the literal operators && || ; and |, checked on the raw
 # command string: a quoted operator still forces the conservative path because
@@ -430,7 +434,18 @@ def _terminal_operation(command: str) -> str:
     Any shell chaining operator makes a single-command label unsafe:
     `ls && rm -rf x` must not read as `ls`. We split naively on the literal
     operators and only label the whole chain read-only when *every* segment
-    individually resolves to a read-only label; otherwise 'unspecified'.
+    individually resolves to a read-only label.
+
+    Otherwise — instead of collapsing the whole chain to `unspecified` and
+    losing all context — we emit a *joined* label:
+
+        "chain: <seg1>; <seg2>; ..."
+
+    where each <segN> is the segment's own resolved label from the fixed
+    vocabulary, or the literal "unspecified" when that segment resolves to
+    nothing allowlisted. Only resolved labels and the literal "unspecified"
+    ever enter the join — never raw segment text, paths, or arguments — so
+    the coarse-label privacy property is preserved exactly as before.
     """
     try:
         raw = str(command)
@@ -439,6 +454,9 @@ def _terminal_operation(command: str) -> str:
                       for seg in _SHELL_CHAIN_RE.split(raw)]
             if labels and all(label in _READONLY_LABELS for label in labels):
                 return "read-only chain"
+            if labels:
+                joined = "; ".join(label or "unspecified" for label in labels)
+                return f"chain: {joined}"
             return ""
         return _terminal_segment_operation(raw)
     except (TypeError, ValueError):

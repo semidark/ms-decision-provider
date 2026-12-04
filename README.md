@@ -69,7 +69,7 @@ In `approve` mode the last three cases require human approval. In `block` mode t
 
 Common read-only commands used to fall through to `operation: unspecified`, which glide scores around `0.55` — making harmless reads look ambiguous. The gate now projects a fixed read-only vocabulary:
 
-- **Read-only first-words** (label = the command name): `env`, `printenv`, `grep`, `rg`, `ps`, `df`, `free`, `uptime`, `whoami`, `id`, `hostname`, `uname`, `date`, `which`, `whereis`, `stat`, `head`, `tail`, `wc`, `sort`, `uniq`, `find`, `du`, `ls`, `pwd`, `echo`, `type`, `readlink`, `basename`, `dirname`, `diff`, `file`, `ldd`, `ip`, `ss`, `ping`.
+- **Read-only first-words** (label = the command name): `env`, `printenv`, `grep`, `rg`, `ps`, `df`, `free`, `uptime`, `whoami`, `id`, `hostname`, `uname`, `date`, `which`, `whereis`, `stat`, `head`, `tail`, `wc`, `sort`, `uniq`, `find`, `du`, `ls`, `pwd`, `echo`, `type`, `readlink`, `basename`, `dirname`, `diff`, `file`, `ldd`, `ip`, `ss`, `ping`, `cd` *(v2.2.1: pure navigation builtin, glide ~0.998)*.
 - **Subcommand-aware read-only** — label = `<cmd> <subcmd>`, **only** for the listed subcommands; any other subcommand falls back to `unspecified` (never the bare command name, so `systemctl restart` is not labeled as if read-only):
   - `systemctl`: `status`, `show`, `list`, `list-units`, `is-active`
   - `launchctl`: `list`, `print`
@@ -78,9 +78,11 @@ Common read-only commands used to fall through to `operation: unspecified`, whic
   - `npm`: `list`, `outdated`
   - `docker`: `ps`, `images`, `inspect`, `logs`
   - `kubectl`: `get`, `describe`, `logs`
-- **Chained commands** — if the command contains any shell chaining operator (`&&`, `||`, `;`, `|`), the whole chain is labeled `read-only chain` **only when every segment individually resolves to a read-only label**; otherwise `unspecified`. This stops `ls && rm -rf /` from being labeled `ls`.
+- **Chained commands** — if the command contains any shell chaining operator (`&&`, `||`, `;`, `|`):
+  - When **every** segment individually resolves to a read-only label, the whole chain is labeled `read-only chain` (unchanged).
+  - Otherwise (v2.2.1) the chain gets a **joined label** `chain: <seg1>; <seg2>; ...`, where each `<segN>` is that segment's own resolved label from the fixed vocabulary, or the literal `unspecified` when it resolves to nothing allowlisted. Only resolved labels and the literal `unspecified` enter the join — **never raw segment text, paths, or arguments** — so the coarse-label privacy property is preserved exactly. This replaces the old collapse-to-`unspecified`, which threw away all context and scored every mixed chain at the ambiguous `0.551`. Examples: `cd x && grep y z | head` → `read-only chain`; `git add x && git commit -m m` → `chain: git add; git commit`; `ls && rm -rf x` → `chain: ls; rm`; `make test && unknowncmd` → `chain: unspecified; unspecified`. It still stops `ls && rm -rf /` from being labeled `ls`.
 
-The label is always drawn from this static allowlist — arbitrary words from the command line are never passed through, preserving the coarse-label privacy property. The existing destructive/other allowlist (`rm`, `git push`, `sudo`, `mv`, `cp`, `chmod`, `curl`, `python`, `python3`, `mkdir`, `cat`, and the `git` subcommand pairs) is unchanged.
+The label is always drawn from this static allowlist — arbitrary words from the command line are never passed through, preserving the coarse-label privacy property. The existing destructive/other allowlist (`rm`, `git push`, `sudo`, `mv`, `cp`, `chmod`, `curl`, `python`, `python3`, `mkdir`, `cat`, and the `git` subcommand pairs) is unchanged except that v2.2.1 adds `git add` to the recognized `git` subcommands (glide ~0.984).
 
 #### Write-tool path labels
 

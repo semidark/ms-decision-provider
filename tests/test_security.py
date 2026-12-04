@@ -301,16 +301,27 @@ class SecurityTests(unittest.TestCase):
 
     def test_shell_chain_rule(self):
         cases = [
+            # All segments read-only -> "read-only chain" (unchanged path).
             ("ls && pwd", "read-only chain"),
             ("ls | grep x", "read-only chain"),
             ("env; whoami", "read-only chain"),
             ("ls -la && df -h | tail -n 5", "read-only chain"),
             ("systemctl status ssh && uptime", "read-only chain"),
-            ("ls && rm -rf x", "unspecified"),
-            ("ls; rm x", "unspecified"),
-            ("ls | sudo reboot", "unspecified"),
-            ("systemctl restart ssh && ls", "unspecified"),
-            ("ls &&", "unspecified"),  # empty trailing segment cannot resolve read-only
+            # v2.2.1: `cd` is now a read-only navigation builtin.
+            ("cd /tmp && ls", "read-only chain"),
+            ("cd ~ && grep foo f | head", "read-only chain"),
+            # Not every segment read-only -> joined "chain: a; b" label built
+            # from resolved labels only (never raw text/paths/args).
+            ("ls && rm -rf x", "chain: ls; rm"),
+            ("ls; rm x", "chain: ls; rm"),
+            ("ls | sudo reboot", "chain: ls; sudo"),
+            ("systemctl restart ssh && ls", "chain: unspecified; ls"),
+            # v2.2.1: `git add` is now a known git subcommand.
+            ("git add x && git commit -m m", "chain: git add; git commit"),
+            ("git add x && git push", "chain: git add; git push"),
+            # Unresolvable segments become the literal "unspecified".
+            ("make test && unknowncmd", "chain: unspecified; unspecified"),
+            ("ls &&", "chain: ls; unspecified"),  # empty trailing segment
         ]
         for command, expected in cases:
             with self.subTest(command=command):
@@ -318,14 +329,53 @@ class SecurityTests(unittest.TestCase):
                     provider._project_operation("terminal", {"command": command}),
                     f"Tool call: terminal; operation: {expected}")
 
+    def test_joined_chain_label_carries_no_raw_text(self):
+        # The joined label is composed only of fixed-vocabulary labels and the
+        # literal "unspecified": no path separators, no user paths, no quoted
+        # strings, and no sentinel word may reach the egress label.
+        sentinel = "SENTINEL_WORD_XYZ"
+        commands = [
+            f"cd /home/user/{sentinel} && grep {sentinel} /etc/shadow | rm -rf /home/{sentinel}",
+            f"git add /home/user/{sentinel}.py && git commit -m '{sentinel}'",
+            f"ls /home/{sentinel} && rm -rf /var/lib/{sentinel}",
+            f"make {sentinel} && {sentinel} --path=/home/{sentinel}",
+        ]
+        base_vocab = (provider._READONLY_LABELS
+                     | provider._TERMINAL_CMDS
+                     | {f"git {s}" for s in provider._GIT_SUBCMDS}
+                     | {"unspecified"})
+        for command in commands:
+            with self.subTest(command=command):
+                state = provider._project_operation("terminal", {"command": command})
+                operation = state.split("operation: ", 1)[1]
+                self.assertNotIn(sentinel, operation)
+                self.assertNotIn("/", operation)
+                self.assertNotIn("'", operation)
+                self.assertNotIn('"', operation)
+                self.assertTrue(operation.startswith("chain: "))
+                parts = operation[len("chain: "):].split("; ")
+                self.assertTrue(parts, "joined label must have at least one part")
+                for part in parts:
+                    self.assertIn(part, base_vocab)
+
     def test_operation_labels_are_a_fixed_vocabulary(self):
         # No arbitrary word from the command line may reach the egress label:
-        # every projection is one of the static vocabulary entries.
+        # every projection is one of the static vocabulary entries, or a
+        # "chain: a; b" join whose every part is itself a vocabulary entry.
         sentinel = "SENTINEL_WORD_XYZ"
-        known = (provider._READONLY_LABELS
+        base = (provider._READONLY_LABELS
                 | provider._TERMINAL_CMDS
                 | {f"git {s}" for s in provider._GIT_SUBCMDS}
-                | {"read-only chain", "unspecified"})
+                | {"unspecified"})
+
+        def in_vocabulary(operation: str) -> bool:
+            if operation in base or operation == "read-only chain":
+                return True
+            if operation.startswith("chain: "):
+                return all(part in base
+                          for part in operation[len("chain: "):].split("; "))
+            return False
+
         commands = [
             f"{sentinel} arg",
             f"ls {sentinel}",
@@ -339,7 +389,8 @@ class SecurityTests(unittest.TestCase):
                 state = provider._project_operation("terminal", {"command": command})
                 self.assertNotIn(sentinel, state)
                 operation = state.split("operation: ", 1)[1]
-                self.assertIn(operation, known)
+                self.assertTrue(in_vocabulary(operation),
+                              f"label escaped fixed vocabulary: {operation!r}")
 
     def test_gate_message_distinguishes_unavailable_low_score_and_advisory(self):
         # Thresholds pinned so the message text is deterministic regardless
